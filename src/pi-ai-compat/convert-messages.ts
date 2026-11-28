@@ -2,14 +2,16 @@
  * Fork-owned copy of pi-ai's `convertMessages`/`convertTools` from
  * `api/openai-completions.ts`.
  *
- * Provenance: @earendil-works/pi-ai 1.5.0,
+ * Provenance: @earendil-works/pi-ai 1.7.0,
  * `dist/api/openai-completions.js` (verbatim: convertMessages, convertTools
- * and their file-local helpers — the is*ContentBlock guards, the OpenAI
- * reasoning-detail parsers, isOpenAICompletionsReasoningField — plus the
+ * and their file-local helpers — the is*ContentBlock guards and
+ * resolveReasoningReplay — plus the
  * `OpenAICompletionsOptions`/`ConvertCompletionsMessagesOptions` types from
  * the corresponding .d.ts). External helpers live in sibling copies:
  * ./hash.ts, ./sanitize-unicode.ts, ./transcript.ts,
- * ./transform-messages.ts, ./constrained-sampling.ts; `getSystemMessageText`
+ * ./transform-messages.ts, ./constrained-sampling.ts, and
+ * ./openai-completions-reasoning.ts (the reasoning-detail decoders and
+ * thinking-signature encoding, pi-ai 1.7); `getSystemMessageText`
  * and `renderSystemMessageUpdate` are re-imported from the pi-ai root entry
  * (root-exported). Owning this file lets pi-ai live in `peerDependencies`
  * (avoids the host-provided-packages warning). Synced whenever the
@@ -34,6 +36,12 @@ import {
 	type ToolCall,
 	type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import {
+	decodeLegacyToolCallReasoningDetail,
+	decodeThinkingSignature,
+	type CompletionsThinkingSignature,
+	type OpenAIReasoningDetail,
+} from "./openai-completions-reasoning.ts";
 import {
 	getGrammarToolInput,
 	getJsonSchemaToolParameters,
@@ -78,19 +86,10 @@ export type ConvertMessagesCompat = Omit<
 	vllmPriority?: OpenAICompletionsCompat["vllmPriority"];
 };
 
-type ReasoningDetail = {
-	id?: string | null;
-	format?: string;
-	index?: number;
-} & (
-	| { type: "reasoning.summary"; summary: string }
-	| { type: "reasoning.encrypted"; data: string }
-	| { type: "reasoning.text"; text: string; signature?: string | null }
-);
-
 /** Assistant wire message plus the non-standard reasoning fields pi-ai adds. */
 type AssistantChatMessage = ChatCompletionMessageParam & {
-	reasoning_details?: ReasoningDetail[];
+	reasoning_details?: OpenAIReasoningDetail[];
+	reasoning_opaque?: string;
 	reasoning?: string;
 	reasoning_content?: string;
 	reasoning_text?: string;
@@ -113,76 +112,6 @@ function isToolCallBlock(block: ContentBlock): block is ToolCall {
 
 function isImageContentBlock(block: ContentBlock): block is ImageContent {
 	return block.type === "image";
-}
-
-function isReasoningDetailObject(detail: unknown): detail is Record<string, unknown> {
-	return typeof detail === "object" && detail !== null && !Array.isArray(detail);
-}
-
-function hasValidCommonReasoningDetailFields(candidate: Record<string, unknown>): boolean {
-	return (
-		(candidate.id === undefined || candidate.id === null || typeof candidate.id === "string") &&
-		(candidate.format === undefined || typeof candidate.format === "string") &&
-		(candidate.index === undefined || typeof candidate.index === "number")
-	);
-}
-
-function isOpenAIReasoningDetail(detail: unknown): detail is ReasoningDetail {
-	if (!isReasoningDetailObject(detail) || !hasValidCommonReasoningDetailFields(detail)) {
-		return false;
-	}
-	switch (detail.type) {
-		case "reasoning.summary":
-			return typeof detail.summary === "string";
-		case "reasoning.encrypted":
-			return typeof detail.data === "string";
-		case "reasoning.text":
-			return (
-				typeof detail.text === "string" &&
-				(detail.signature === undefined || detail.signature === null || typeof detail.signature === "string")
-			);
-		default:
-			return false;
-	}
-}
-
-function parseOpenAIReasoningDetails(signature: string | undefined): ReasoningDetail[] | undefined {
-	if (!signature)
-		return undefined;
-	try {
-		const parsed = JSON.parse(signature) as unknown;
-		return Array.isArray(parsed) && parsed.length > 0 && parsed.every(isOpenAIReasoningDetail)
-			? (parsed as ReasoningDetail[])
-			: undefined;
-	}
-	catch {
-		return undefined;
-	}
-}
-
-function parseLegacyEncryptedReasoningDetail(signature: string | undefined): ReasoningDetail | undefined {
-	if (!signature)
-		return undefined;
-	try {
-		const parsed = JSON.parse(signature) as unknown;
-		return isOpenAIReasoningDetail(parsed) &&
-			parsed.type === "reasoning.encrypted" &&
-			typeof parsed.id === "string" &&
-			parsed.id.length > 0 &&
-			parsed.data.length > 0
-			? parsed
-			: undefined;
-	}
-	catch {
-		return undefined;
-	}
-}
-
-const OPENAI_COMPLETIONS_REASONING_FIELDS = ["reasoning", "reasoning_content", "reasoning_text"] as const;
-type OpenAICompletionsReasoningField = (typeof OPENAI_COMPLETIONS_REASONING_FIELDS)[number];
-
-function isOpenAICompletionsReasoningField(field: string): field is OpenAICompletionsReasoningField {
-	return (OPENAI_COMPLETIONS_REASONING_FIELDS as readonly string[]).includes(field);
 }
 
 type ConvertToolsResult = OpenAI.Chat.Completions.ChatCompletionTool | {
@@ -342,7 +271,7 @@ export function convertMessages(
 			// Some providers don't accept null content, use empty string instead
 			const assistantMsg: AssistantChatMessage = {
 				role: "assistant",
-				content: compat.requiresAssistantAfterToolResult ? "" : null,
+				content: compat.requiresAssistantAfterToolResult || compat.requiresNonNullAssistantContent ? "" : null,
 			};
 			const assistantTextParts = msg.content
 				.filter(isTextContentBlock)
@@ -354,14 +283,7 @@ export function convertMessages(
 			const assistantText = assistantTextParts.map((part) => part.text).join("");
 			const thinkingBlocks = msg.content.filter(isThinkingContentBlock);
 			const toolCalls = msg.content.filter(isToolCallBlock);
-			const signedReasoningDetails = thinkingBlocks
-				.map((block) => parseOpenAIReasoningDetails(block.thinkingSignature))
-				.find((details) => details !== undefined);
-			const legacyReasoningDetails = toolCalls
-				.map((toolCall) => parseLegacyEncryptedReasoningDetail(toolCall.thoughtSignature))
-				.filter((detail) => detail !== undefined);
-			const preservedReasoningDetails = signedReasoningDetails ??
-				(legacyReasoningDetails.length > 0 ? legacyReasoningDetails : undefined);
+			const reasoningReplay = resolveReasoningReplay(thinkingBlocks, toolCalls);
 			const nonEmptyThinkingBlocks = thinkingBlocks.filter((block) => block.thinking.trim().length > 0);
 			if (nonEmptyThinkingBlocks.length > 0) {
 				if (compat.requiresThinkingAsText) {
@@ -381,14 +303,13 @@ export function convertMessages(
 						assistantMsg.content = assistantText;
 					}
 					// reasoning_details is the structured alternative to a raw reasoning field.
-					if (!preservedReasoningDetails) {
-						// Use the signature from the first thinking block if available (for llama.cpp server + gpt-oss)
-						let signature = nonEmptyThinkingBlocks[0].thinkingSignature;
-						if (model.provider === "opencode-go" && signature === "reasoning") {
-							signature = "reasoning_content";
+					if (reasoningReplay?.kind !== "details") {
+						let field = reasoningReplay?.field;
+						if (model.provider === "opencode-go" && field === "reasoning") {
+							field = "reasoning_content";
 						}
-						if (signature && isOpenAICompletionsReasoningField(signature)) {
-							assistantMsg[signature] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
+						if (field) {
+							assistantMsg[field] = nonEmptyThinkingBlocks.map((block) => block.thinking).join("\n");
 						}
 					}
 				}
@@ -424,8 +345,10 @@ export function convertMessages(
 					};
 				});
 			}
-			if (preservedReasoningDetails) {
-				assistantMsg.reasoning_details = preservedReasoningDetails;
+			if (reasoningReplay?.kind === "details") {
+				assistantMsg.reasoning_details = reasoningReplay.details;
+			} else if (reasoningReplay?.kind === "opaque") {
+				assistantMsg.reasoning_opaque = reasoningReplay.opaque;
 			}
 			if (
 				compat.requiresReasoningContentOnAssistantMessages &&
@@ -516,4 +439,26 @@ export function convertMessages(
 		lastRole = msg.role;
 	}
 	return params;
+}
+
+/**
+ * The reasoning replay data of one assistant message: the first `reasoning_details` (or, for older sessions, the
+ * encrypted details on its tool calls), else the latest Copilot `reasoning_opaque`, else the reasoning field of
+ * the first thinking block with text.
+ */
+function resolveReasoningReplay(
+	thinkingBlocks: ThinkingContent[],
+	toolCalls: ToolCall[],
+): CompletionsThinkingSignature | undefined {
+	const signatures = thinkingBlocks.map((block) => decodeThinkingSignature(block.thinkingSignature));
+	const details = signatures.find((signature) => signature?.kind === "details");
+	if (details) return details;
+	const legacyDetails = toolCalls
+		.map((toolCall) => decodeLegacyToolCallReasoningDetail(toolCall.thoughtSignature))
+		.filter((detail) => detail !== undefined);
+	if (legacyDetails.length > 0) return { kind: "details", details: legacyDetails };
+	const opaque = signatures.findLast((signature) => signature?.kind === "opaque");
+	if (opaque) return opaque;
+	const firstWithText = signatures[thinkingBlocks.findIndex((block) => block.thinking.trim().length > 0)];
+	return firstWithText?.kind === "field" ? firstWithText : undefined;
 }

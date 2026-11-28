@@ -2,7 +2,7 @@
  * Lemonade Server completions — openai-completions fork with Lemonade error
  * shape recognition and mid-stream 429 retry support.
  *
- * Based on @earendil-works/pi-ai openai-completions.ts. Differences:
+ * Based on @earendil-works/pi-ai 1.7.0 openai-completions.ts. Differences:
  * - Detects Lemonade mid-stream SSE error events (error.type, error.status_code,
  *   error.details.retryable) as described in .pi/lemonade-error-shapes.md
  * - Retries on SSE event error status_code 429 with exponential backoff
@@ -47,14 +47,22 @@ import {
 	clampMaxTokensToContext,
 	resolveSamplingParams,
 } from "./pi-ai-compat/simple-options.ts";
-import { parseToolCallArguments } from "@earendil-works/pi-ai";
 import {
+	parseToolCallArguments,
+	parseStreamingJson,
 	type AssistantMessageEventStream,
 	calculateCost,
 	clampThinkingLevel,
 	createAssistantMessageEventStream,
-	parseStreamingJson,
 } from "@earendil-works/pi-ai";
+import {
+	appendOpenAIReasoningDetail,
+	encodeThinkingSignature,
+	isOpenAIReasoningDetail,
+	OPENAI_COMPLETIONS_REASONING_FIELDS,
+	type OpenAICompletionsReasoningField,
+	type OpenAIReasoningDetail,
+} from "./pi-ai-compat/openai-completions-reasoning.ts";
 
 /** Extended options for Lemonade completions with retry config. */
 export interface LemonadeCompletionsOptions extends OpenAICompletionsOptions {
@@ -378,6 +386,15 @@ interface HttpRetryOptions {
 	maxRetries?: number;
 	maxRetryDelayMs?: number;
 	signal?: AbortSignal;
+	/**
+	 * Called for each attempt that failed with an HTTP status, before the
+	 * retry decision. SDKs reject non-2xx responses, so this is the only
+	 * place their status and headers reach the caller's `onResponse`.
+	 */
+	onErrorResponse?: (response: {
+		status: number;
+		headers: Record<string, string>;
+	}) => void | Promise<void>;
 }
 
 /**
@@ -401,6 +418,14 @@ async function retryProviderRequest<T>(
 			return await request();
 		} catch (error) {
 			if (options?.signal?.aborted) throw error;
+			if (isProviderHttpError(error) && error.status !== undefined) {
+				await options?.onErrorResponse?.({
+					status: error.status,
+					headers: error.headers
+						? Object.fromEntries(error.headers.entries())
+						: {},
+				});
+			}
 			if (
 				retriesRemaining <= 0 ||
 				!isProviderHttpError(error) ||
@@ -562,7 +587,10 @@ function getCompat(model: Model<"openai-completions">): ResolvedCompat {
 		requiresThinkingAsText: compat?.requiresThinkingAsText ?? false,
 		requiresReasoningContentOnAssistantMessages:
 			compat?.requiresReasoningContentOnAssistantMessages ?? false,
-		thinkingFormat: compat?.thinkingFormat ?? "openai",
+		thinkingFormat:
+			compat?.thinkingFormat === "ant-ling"
+				? "deepseek"
+				: (compat?.thinkingFormat ?? "openai"),
 		supportsStrictMode: compat?.supportsStrictMode ?? true,
 		chatTemplateKwargs: compat?.chatTemplateKwargs,
 		chatTemplateArgs: compat?.chatTemplateArgs,
@@ -745,16 +773,6 @@ function applyThinkingParams(
 			openRouterParams.reasoning = {
 				effort: model.thinkingLevelMap?.off ?? "none",
 			};
-		}
-		return;
-	}
-
-	if (compat.thinkingFormat === "ant-ling") {
-		if (effort) {
-			const value = model.thinkingLevelMap?.[effort];
-			if (typeof value === "string") {
-				(params as any).reasoning = { effort: value };
-			}
 		}
 		return;
 	}
@@ -1299,6 +1317,26 @@ export const stream: StreamFunction<
 	// Set when a retryable error was not retried because content had already
 	// streamed, so the terminal error message can explain why.
 	let retrySuppressed = false;
+	// Replay metadata of the current attempt: `reasoning_details` and
+	// `reasoning_opaque` (pi-ai 1.7). Serialized once when a thinking block is
+	// finalized; the terminal catch finalizes any partial block too.
+	let streamedReasoningDetails: OpenAIReasoningDetail[] | undefined;
+	let streamedReasoningField: OpenAICompletionsReasoningField | undefined;
+	let streamedReasoningOpaque: string | undefined;
+	const applyStreamedReplayData = (block: ThinkingContent): void => {
+		if (streamedReasoningDetails !== undefined) {
+			block.thinkingSignature = encodeThinkingSignature({
+				kind: "details",
+				details: streamedReasoningDetails,
+			});
+		} else if (streamedReasoningOpaque !== undefined) {
+			block.thinkingSignature = encodeThinkingSignature({
+				kind: "opaque",
+				field: streamedReasoningField,
+				opaque: streamedReasoningOpaque,
+			});
+		}
+	};
 
 	const executeStream = async () => {
 		// `output` outlives a single attempt, so each attempt has to reset what
@@ -1315,6 +1353,9 @@ export const stream: StreamFunction<
 		output.errorMessage = undefined;
 		output.responseId = undefined;
 		output.responseModel = undefined;
+		streamedReasoningDetails = undefined;
+		streamedReasoningField = undefined;
+		streamedReasoningOpaque = undefined;
 
 		const apiKey = getClientApiKey(
 			model.provider,
@@ -1359,6 +1400,8 @@ export const stream: StreamFunction<
 				maxRetries: options?.maxRetries,
 				maxRetryDelayMs: options?.maxRetryDelayMs,
 				signal: options?.signal,
+				onErrorResponse: (errorResponse) =>
+					options?.onResponse?.(errorResponse, model),
 			},
 		);
 
@@ -1397,6 +1440,7 @@ export const stream: StreamFunction<
 					partial: output,
 				});
 			} else if (block.type === "thinking") {
+				applyStreamedReplayData(block);
 				eventStream.push({
 					type: "thinking_end",
 					contentIndex,
@@ -1568,20 +1612,24 @@ export const stream: StreamFunction<
 				// must precede the text block (upstream fix #10926).
 				// Thinking/reasoning content
 				const deltaFields = choice.delta as Record<string, unknown>;
-				const reasoningFields = [
-					"reasoning_content",
-					"reasoning",
-					"reasoning_text",
-				];
-				const foundReasoningField = reasoningFields.find(
-					(f) =>
-						typeof deltaFields[f] === "string" &&
-						(deltaFields[f] as string).length > 0,
-				);
+				let foundReasoningField: OpenAICompletionsReasoningField | null = null;
+				for (const field of OPENAI_COMPLETIONS_REASONING_FIELDS) {
+					const value = deltaFields[field];
+					if (typeof value === "string" && value.length > 0) {
+						foundReasoningField = field;
+						break;
+					}
+				}
 				if (foundReasoningField) {
 					const delta = deltaFields[foundReasoningField] as string;
 					if (delta.length > 0) {
-						const block = ensureThinkingBlock(foundReasoningField);
+						const thinkingSignature =
+							model.provider === "opencode-go" &&
+							foundReasoningField === "reasoning"
+								? "reasoning_content"
+								: foundReasoningField;
+						streamedReasoningField = thinkingSignature;
+						const block = ensureThinkingBlock(thinkingSignature);
 						block.thinking += delta;
 						eventStream.push({
 							type: "thinking_delta",
@@ -1589,6 +1637,27 @@ export const stream: StreamFunction<
 							delta,
 							partial: output,
 						});
+					}
+				}
+
+				const reasoningOpaque = deltaFields.reasoning_opaque;
+				if (
+					typeof reasoningOpaque === "string" &&
+					reasoningOpaque.length > 0
+				) {
+					ensureThinkingBlock("");
+					streamedReasoningOpaque = reasoningOpaque;
+				}
+
+				const reasoningDetails = (choice.delta as {
+					reasoning_details?: unknown;
+				}).reasoning_details;
+				if (Array.isArray(reasoningDetails)) {
+					for (const detail of reasoningDetails) {
+						if (!isOpenAIReasoningDetail(detail)) continue;
+						ensureThinkingBlock("");
+						streamedReasoningDetails ??= [];
+						appendOpenAIReasoningDetail(streamedReasoningDetails, detail);
 					}
 				}
 
@@ -1712,6 +1781,7 @@ export const stream: StreamFunction<
 			// clears both streaming scratch fields on a completed tool call.
 			const partial = output.content;
 			for (const block of partial) {
+				if (block.type === "thinking") applyStreamedReplayData(block);
 				delete (block as { partialArgs?: string }).partialArgs;
 				delete (block as { streamIndex?: number }).streamIndex;
 			}

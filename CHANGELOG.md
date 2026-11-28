@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.4] - 2026-11-28
+
+### Changed
+
+- **core:** pi 1.7.0 compatibility; dependency pins move to
+  `@earendil-works/pi-ai` `~1.7.0` and `@earendil-works/pi-coding-agent`
+  `~1.7.0`.
+- **streaming:** Thinking replay metadata (`reasoning_details` and
+  `reasoning_opaque`) is preserved for later turns via pi-ai 1.7.0's new
+  reasoning-replay helpers; the fork previously handled only plain reasoning
+  fields. No Lemonade-specific streaming behavior changed.
+- **streaming:** Error and retried responses are reported to the response
+  callback via pi-ai 1.7.0's `onErrorResponse` (pi's
+  `after_provider_response` hook fires for each attempt).
+- **streaming:** The deprecated `ant-ling` thinking format is treated as
+  `deepseek`, matching pi-ai 1.7.0.
+- **core:** Video models (`video` label or `thenoise` recipe) are skipped
+  during discovery; Loom models are discovered as chat models.
+
+### Added
+
+- **model heuristics:** Support for Lemonade's Loom models, including
+  always-on cards and graded thinking effort.
+- **model heuristics:** Thinking support for Inkling, Flint, Laguna, Mellum,
+  Nanbeige, Sage, and Spark models; MiniCPM-V-4.7 follows the MiniCPM rule.
+
 ## [1.4.3] - 2026-11-20
 
 ### Changed
@@ -627,6 +653,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Lemonade expects a `"system"` role rather than `"developer"`.
 - **HTTPS not supported** — the base URL always uses `http://`.
 
+[1.4.4]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.0...v1.4.1

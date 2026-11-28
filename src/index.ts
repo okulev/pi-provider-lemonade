@@ -38,8 +38,9 @@
  * 3. **Downloaded, non-cloud** — local models not loaded, case-insensitive sort.
  * 4. **Downloaded, cloud recipe** — cloud models, lowest priority, case-insensitive sort.
  *
- * Recipe and label fields from `/v1/models` are not consulted for filtering.
- * Vision detection is capability-based: models whose `/api/show` reports the
+ * Recipe and label fields from `/v1/models` are used only for sorting and
+ * the `/api/show` pre-filter, plus recipe-aware Loom hints; they never decide
+ * inclusion. Vision detection is capability-based: models whose `/api/show` reports the
  * `vision` capability are registered with `input: ["text", "image"]`, so pi's
  * image paste/drag reaches them as OpenAI `image_url` content parts (the
  * llama.cpp backend loads the `mmproj` companion automatically).
@@ -56,18 +57,22 @@
  * `compat`.
  *
  * `compat.thinkingFormat` for builtin-model ids comes from
- * `builtinModelsCompatHints` (`builtin-models-heuristics.ts`) — id-based heuristics
- * derived from the fetched builtin-models chat templates: `qwen` for
- * Qwen3.8 (its template reads `enable_thinking` **and** a strict
- * `reasoning_effort` enum), `qwen-chat-template` for the
- * `enable_thinking`-kwarg families
- * (Qwen3/3.5/3.6, MiniCPM, GLM-4.5/4.7, Nemotron-3, Ornith, DeepSeek-V4, …),
- * `deepseek` for DeepSeek-R1-Distill, `chat-template` + kwargs for LFM2.5
- * and Muse-Glimmer (`reasoning_strength`).
+ * `builtinModelsCompatHints(id, recipe)` (`builtin-models-heuristics.ts`) —
+ * id-based heuristics derived from the fetched builtin-models chat templates
+ * and Loom cards: `qwen` for Qwen3.8/Qwen3.8-Flash-Next, K2-Horizon,
+ * Spark-X2.6 and Inkling-Loom (their template/card reads `enable_thinking`
+ * **and** `reasoning_effort`; Inkling-GGUF stays default `openai`),
+ * `qwen-chat-template` for the `enable_thinking`-kwarg families (Qwen3/3.5/
+ * 3.6, MiniCPM, GLM-4.5/4.7, Nemotron-3, Ornith, DeepSeek-V4, Gemma-4,
+ * Laguna, Mellum, Nanbeige, Sage, Spark-X2.5, …), `deepseek` for
+ * DeepSeek-R1-Distill, `chat-template` + kwargs for LFM2.5 and Muse-Glimmer
+ * (`reasoning_strength`). Loom always-on cards (Flint, LFM2.5-24B-A2B,
+ * Muse-Glimmer) override to `openai` + a medium-only map.
  * `thinkingLevelMap` for those graded-effort models comes from
- * `builtinModelsThinkingLevelMap` (Qwen3.8: `low`/`medium`/`xhigh`, with
- * `minimal` and `high` hidden as duplicates; gpt-oss and Muse-Glimmer:
- * none/minimal/low/medium/high).
+ * `builtinModelsThinkingLevelMap(id, recipe)` (Qwen3.8: `low`/`medium`/`xhigh`,
+ * with `minimal` and `high` hidden as duplicates; Inkling: full
+ * `off`…`max`; Spark-X2.6: `low`/`high`; gpt-oss/Muse-Glimmer:
+ * none/minimal/low/medium/high; gpt-oss-Loom hides off/minimal/xhigh).
  * The default `openai` format (unchanged) is correct for gpt-oss and inert
  * for the always-on families. A `models.json` `compat` override always wins.
  *
@@ -395,8 +400,8 @@ export async function readExtensionConfig(
  * One entry of Lemonade's `GET /v1/models` payload, plus the fields discovery
  * attaches while building the catalog.
  *
- * **Read:** `id`, `downloaded`, `max_context_window`, `recipe` (sorting only —
- * never for filtering), `cost_input_per_million`, `cost_output_per_million`,
+ * **Read:** `id`, `downloaded`, `max_context_window`, `recipe` (sorting and
+ * recipe-aware builtin hints — never for filtering), `cost_input_per_million`, `cost_output_per_million`,
  * and the discovery-populated `capabilities`, `contextLength`, `pinned`,
  * `last_use`, `_showFailed`.
  *
@@ -421,7 +426,8 @@ export interface LemonadeModel {
 	owned_by?: string;
 	/** Documented payload, never read (see the interface doc). */
 	checkpoint?: string;
-	/** Still present in `/v1/models`; used only to sort cloud recipes last. */
+	/** Still present in `/v1/models`; used to sort cloud recipes last and to
+	 *  pick recipe-aware builtin-model hints for Loom bundles. */
 	recipe?: string;
 	/** Documented payload, never read (see the interface doc). */
 	size?: number;
@@ -757,10 +763,11 @@ export function normalizeLemonadeServerUrl(value: string): string {
  *    `"completion"` and `"tools"` — confirming it is a chat-completion LLM
  *    (not image generation, embeddings, speech-to-text, etc.).
  *
- * Recipe and labels are intentionally NOT consulted — capability detection
+ * Recipe and labels are not a capability decision — capability detection
  * from `/api/show` is the source of truth: Lemonade uses distinct backends
  * that do not expose `completion`+`tools` capabilities and are therefore
- * excluded here.
+ * excluded here. Labels are only the cheap `/api/show` pre-filter; `recipe`
+ * is passed to the builtin-model hints for Loom cards.
  */
 
 /**
@@ -809,15 +816,15 @@ export function isChatCompletionLLM(m: LemonadeModel): boolean {
  *   built-in provider's `off: "off"`: the `openai` format sends the map value
  *   as `reasoning_effort`, and llama.cpp accepts none/minimal/low/medium/high
  *   (`none` is the hard disable; `off` is not a valid value). Builtin-model
- *   ids whose templates accept a graded effort (Qwen3.8, gpt-oss,
- *   Muse-Glimmer) get a wider per-model map from
- *   `builtinModelsThinkingLevelMap` instead. Builtin-model ids additionally
- *   get `compat.thinkingFormat` (and, for LFM2.5/Muse-Glimmer,
- *   `compat.chatTemplateKwargs`) from `builtinModelsCompatHints` in
- *   `builtin-models-heuristics.ts` — id heuristics derived from the fetched
- *   builtin-models chat templates (Lemonade does not expose the template;
- *   lemonade-sdk/lemonade#3644). Restrict or remap per-model in
- *   `models.json` if needed.
+ *   ids whose templates/cards accept a graded effort or whose Loom cards
+ *   are always-on get a per-model map from
+ *   `builtinModelsThinkingLevelMap(id, recipe)` instead. Builtin-model ids
+ *   additionally get `compat.thinkingFormat` (and, for LFM2.5/Muse-Glimmer,
+ *   `compat.chatTemplateKwargs`) from `builtinModelsCompatHints(id, recipe)`
+ *   in `builtin-models-heuristics.ts` — id/recipe heuristics derived from
+ *   the fetched builtin-models chat templates and Loom `llm_config.json`
+ *   (Lemonade does not expose the template; lemonade-sdk/lemonade#3644).
+ *   Restrict or remap per-model in `models.json` if needed.
  * - `cost` is derived from `/v1/models` `cost_input_per_million` /
  *   `cost_output_per_million` when present and positive; falls back to
  *   zero when the server does not report per-token pricing.
@@ -877,12 +884,12 @@ export function toModel(
 		opts?.assumeThinking === true
 			? true
 			: (m.capabilities?.includes("thinking") ?? true) ||
-				isBuiltinModelsThinkingFamily(m.id);
+				isBuiltinModelsThinkingFamily(m.id, m.recipe);
 
 	// Builtin-models compat hints (id heuristics from the fetched
 	// builtin-models chat templates — see builtin-models-heuristics.ts). `models.json` compat
 	// overrides applied later by pi always win.
-	const hints = builtinModelsCompatHints(m.id);
+	const hints = builtinModelsCompatHints(m.id, m.recipe);
 
 	return {
 		id: m.id,
@@ -907,11 +914,11 @@ export function toModel(
 			// format never reads the map (it sends the `enable_thinking`
 			// boolean), so the value is inert there.
 			//
-			// Builtin models whose templates accept a graded effort
-			// (Qwen3.8, gpt-oss, Muse-Glimmer) get a wider per-model map
-			// from `builtinModelsThinkingLevelMap` instead.
+			// Builtin models whose templates/cards accept a graded effort
+			// or whose Loom cards are always-on get a per-model map from
+			// `builtinModelsThinkingLevelMap(id, recipe)` instead.
 			thinkingLevelMap:
-				builtinModelsThinkingLevelMap(m.id) ?? {
+				builtinModelsThinkingLevelMap(m.id, m.recipe) ?? {
 					off: "none",
 					minimal: null,
 					low: null,
@@ -1188,13 +1195,20 @@ const DEPLOYMENT_LABELS = new Set([
 	"classification",
 	"classifier", // legacy alias accepted by the server
 	"3d",
+	"video",
 ]);
 
 /** Recipes whose documented default deployment mode (used when a model
  *  declares no deployment label at all) is NOT chat: sd-cpp → image,
- *  whispercpp → transcription, kokoro → tts. An unknown recipe defaults to
- *  "might be chat" — the pre-filter probes rather than skips. */
-const NON_CHAT_DEFAULT_RECIPES = new Set(["sd-cpp", "whispercpp", "kokoro"]);
+ *  whispercpp → transcription, kokoro → tts, thenoise → video. An unknown
+ *  recipe defaults to "might be chat" — the pre-filter probes rather than
+ *  skips. */
+const NON_CHAT_DEFAULT_RECIPES = new Set([
+	"sd-cpp",
+	"whispercpp",
+	"kokoro",
+	"thenoise",
+]);
 
 /** Label pre-filter: can this entry be ruled out as a
  *  chat-completions candidate from its `/v1/models` labels alone, so the

@@ -2,8 +2,7 @@
  * Id-based compat heuristics for Lemonade's **builtin** models.
  *
  * Derived from the builtin-model ground-truth analysis (fetched chat
- * templates for every builtin model; see the dev-only heuristics report in
- * this repository). Lemonade does not expose the chat template through its
+ * templates and Loom cards for every builtin model). Lemonade does not expose the chat template through its
  * API (`/api/show` hard-codes `template: ""`; lemonade-sdk/lemonade#3644
  * requests template exposure), so the model id is the best available signal
  * for which wire mechanism the model's template consumes.
@@ -12,6 +11,10 @@
  * in `index.ts`: the rules are best-effort, cover only the builtin models
  * catalog, and can misfire on a user model that shares an id pattern but
  * uses a different template. `models.json` `compat` overrides always win.
+ * The rules take the model's `recipe` as an optional second argument: Loom
+ * bundles (`loom-fun/*`) carry their request contract in `llm_config.json`
+ * rather than a jinja template, and their always-on cards need
+ * recipe-aware level maps.
  *
  * Vision is intentionally **not** heurised here: the `vision` capability
  * from `/api/show` is the only trustworthy signal (a user model with a
@@ -36,7 +39,8 @@ export interface BuiltinModelsCompatHints {
 	thinkingFormat?: OpenAICompletionsCompat["thinkingFormat"];
 	/**
 	 * `compat.chatTemplateKwargs` for families whose templates read a
-	 * non-standard kwarg. Currently only LFM2.5 (boolean `thinking`).
+	 * non-standard kwarg: LFM2.5 (boolean `thinking`), Muse-Glimmer
+	 * (`reasoning_strength`), and DeepSeek-V4.1 (`enable_thinking`).
 	 */
 	chatTemplateKwargs?: Record<string, ChatTemplateKwargValue>;
 }
@@ -44,32 +48,36 @@ export interface BuiltinModelsCompatHints {
 /**
  * Builtin-model compat hints for a model id.
  *
- * Every rule is verified against the fetched template of at least one
- * member of its family (lemonade main @ 25a73ab, 2026-09-22):
+ * Every rule is verified against the fetched template/card contract of at
+ * least one member of its family (2026-11-28 sync: lemonade 8b48e29f; the
+ * same sync covers the full Loom verdicts):
  *
- * - `qwen` — Qwen3.8: its template reads the `enable_thinking` kwarg
+ * - `qwen` — Qwen3.8 (+ Flash-Next), K2-Horizon, Spark-X2.6 and
+ *   Inkling-Loom: their templates/cards read the `enable_thinking` kwarg
  *   **and** a strict `reasoning_effort` enum (`xhigh`/`medium`/`low`,
  *   `high`→`xhigh`). Thinking defaults ON, so the `qwen` format is safe
  *   here despite the server stripping a top-level `enable_thinking: true`
  *   (the template falls back to ON); OFF is handled by the server's
  *   disable path, and the mapped `reasoning_effort` reaches llama.cpp
- *   natively (the same wire path gpt-oss uses).
+ *   natively (the same wire path gpt-oss uses). Inkling-Loom has no jinja
+ *   template: its card is a toggle + graded-effort card, and the server's
+ *   disable path supplies the `enable_thinking: false` kwarg Loom reads.
  * - `deepseek` — DeepSeek-R1-Distill: static `\n` always-on; the
  *   payload is inert but consistent.
  * - `qwen-chat-template` — templates that read the `enable_thinking`
- *   jinja kwarg: Qwen3/3.5/3.6 (all recipes), MiniCPM 4.1/5/V-4.5+/
- *   o-4.5, GLM-4.5/4.7, Nemotron-3, Ornith-1.5 (Qwen3.5-based — no
- *   "qwen" in the id), DeepSeek-V4 (defaults to thinking OFF),
- *   PromptBridge, SmolLM3, Cogito-v2, and Gemma-4 (`gemma-4`/`gemma4`
- *   — the canonical template reads the kwarg in both directions and
- *   injects `<|think|>` itself when enabled). Gemma-3 is excluded (its
- *   `/think` prompt tokens have no kwarg equivalent). LFM3 (both builtin
- *   models share one template: `enable_thinking | default(true)` +
- *   `preserve_thinking`, verified 2026-11-20). Works for both ON
+ *   jinja kwarg / Loom card toggle: Qwen3/3.5/3.6 (all recipes), MiniCPM
+ *   4.1/5/V-4.5+/V-4.7/o-4.5, GLM-4.5/4.7, Nemotron-3, Ornith-1 (1.0+
+ *   1.5), DeepSeek-V4 (defaults to thinking OFF), PromptBridge, SmolLM3,
+ *   Cogito-v2, Gemma-4 (`gemma-4`/`gemma4` — the canonical template reads
+ *   the kwarg in both directions and injects `<|think|>` itself when
+ *   enabled), LFM3, Laguna-XS-2.1, Mellum2.1, Nanbeige4.3, Sage-A1.5 and
+ *   Spark-X2.5 (Loom cards). Gemma-3 is excluded (its `/think` prompt
+ *   tokens have no kwarg equivalent). Works for both ON
  *   and OFF on llama.cpp and vLLM: Lemonade's server-side thinking
  *   normalization strips a top-level `enable_thinking: true`, so the
  *   `qwen` format cannot turn thinking on.
  * - `chat-template` + kwargs — LFM2.5 reads a boolean `thinking` kwarg;
+ *   (Loom 24B-A2B is always-on and recipe-overridden to `openai`);
  *   Muse-Glimmer reads a free-form `reasoning_strength` string (rendered
  *   into the system prompt as `Reasoning strength: <value>.`), and
  *   DeepSeek-V4.1 reads `enable_thinking` as an alias for its
@@ -86,11 +94,28 @@ export interface BuiltinModelsCompatHints {
  *   off (the model is always-on — the strength is the only control it
  *   has).
  */
-export function builtinModelsCompatHints(id: string): BuiltinModelsCompatHints | undefined {
+export function builtinModelsCompatHints(
+	id: string,
+	recipe?: string,
+): BuiltinModelsCompatHints | undefined {
 	const n = id.toLowerCase();
+	// Loom bundles carry their own template contract (`llm_config.json`):
+	// toggle cards read `chat_template_kwargs.enable_thinking`; effort cards
+	// read `reasoning_effort` (the bundled config carries per-level
+	// instructions). Always-on cards ignore both. These two families are
+	// always-on on Loom, where the generic family rule would send a
+	// template kwarg the card does not read.
+	if (recipe?.toLowerCase() === "loom") {
+		if (/muse-glimmer|^lfm2\.5-24b/.test(n)) return { thinkingFormat: "openai" };
+		// Inkling's card is a toggle + graded-effort card: the server's
+		// disable path turns the top-level `enable_thinking: false` into
+		// `chat_template_kwargs.enable_thinking: false`, which Loom reads.
+		if (/inkling/.test(n)) return { thinkingFormat: "qwen" };
+	}
 	if (/deepseek-r1/.test(n)) return { thinkingFormat: "deepseek" };
 	if (/qwen3\.8/.test(n)) return { thinkingFormat: "qwen" };
 	if (/k2-horizon/.test(n)) return { thinkingFormat: "qwen" };
+	if (/spark-x2\.6/.test(n)) return { thinkingFormat: "qwen" };
 	if (/deepseek-v4\.1/.test(n)) {
 		return {
 			thinkingFormat: "chat-template",
@@ -98,7 +123,7 @@ export function builtinModelsCompatHints(id: string): BuiltinModelsCompatHints |
 		};
 	}
 	if (
-		/qwen|minicpm|nemotron|promptbridge|smollm3|ornith|deepseek-v4|gemma-?4|cogito|lfm3/.test(
+		/qwen|minicpm|nemotron|promptbridge|smollm3|ornith|deepseek-v4|gemma-?4|cogito|lfm3|laguna|mellum|nanbeige|sage|spark-x2\.5/.test(
 			n,
 		) ||
 		/glm-4\.[57]/.test(n)
@@ -124,7 +149,7 @@ export function builtinModelsCompatHints(id: string): BuiltinModelsCompatHints |
 
 /**
  * Per-model `thinkingLevelMap` for builtin models whose templates accept
- * graded thinking effort (see the heuristics report, section 10).
+ * graded thinking effort.
  * Returns `undefined` for every other id — the caller keeps the
  * restricted `{ off, medium }` default.
  *
@@ -137,7 +162,13 @@ export function builtinModelsCompatHints(id: string): BuiltinModelsCompatHints |
  *   `none`/`minimal`/`low`/`medium`/`high` range, `xhigh` hidden.
  * - Muse-Glimmer — `reasoning_strength` is a free-form string (default
  *   `high`): the same range as gpt-oss, delivered through
- *   `chatTemplateKwargs` (see `builtinModelsCompatHints`).
+ *   `chatTemplateKwargs` (see `builtinModelsCompatHints`); the Loom card is
+ *   always-on and recipe-overridden to a medium-only map.
+ * - Inkling — full `off`…`max` map (strict `reasoning_effort` enum; the
+ *   GGUF template and the Loom card both accept every pi level).
+ * - Spark-X2.6 — `off: "none"`, only `low`/`high` exposed, `medium` hidden.
+ * - Loom always-on cards / LFM2.5-24B-A2B / Muse-Glimmer-Loom — medium-only
+ *   map. gpt-oss-Loom — `off: null`, `low`/`medium`/`high` exposed.
  * - K2-Horizon — strict enum `high`/`medium`/`low` (anything else raises a
  *   template exception; the disable branch precedes the effort chain, so
  *   the server's disable-path `reasoning_effort: "none"` rewrite is safe):
@@ -150,8 +181,58 @@ export function builtinModelsCompatHints(id: string): BuiltinModelsCompatHints |
  *   inert), but it genuinely reasons: a medium-only map, so the selector
  *   shows a read-only "thinking: medium" instead of a dead "off".
  */
-export function builtinModelsThinkingLevelMap(id: string): ThinkingLevelMap | undefined {
+export function builtinModelsThinkingLevelMap(
+	id: string,
+	recipe?: string,
+): ThinkingLevelMap | undefined {
 	const n = id.toLowerCase();
+	const mediumOnly = {
+		off: null,
+		minimal: null,
+		low: null,
+		medium: "medium",
+		high: null,
+		xhigh: null,
+	};
+	// Loom cards whose own `llm_config.json` says `thinking: "always"`:
+	// there is no off-switch (their READMEs list reasoning effort as
+	// "not applicable"). A medium-only map makes the selector a read-only
+	// indicator instead of a dead "off".
+	if (recipe?.toLowerCase() === "loom") {
+		if (/flint|muse-glimmer|^lfm2\.5-24b/.test(n)) return mediumOnly;
+		if (/gpt-oss/.test(n)) {
+			return {
+				off: null,
+				minimal: null,
+				low: "low",
+				medium: "medium",
+				high: "high",
+				xhigh: null,
+			};
+		}
+	}
+	if (/inkling/.test(n)) {
+		return {
+			off: "none",
+			minimal: "minimal",
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: "xhigh",
+			max: "max",
+		};
+	}
+	if (/spark-x2\.6/.test(n)) {
+		return {
+			off: "none",
+			minimal: null,
+			low: "low",
+			medium: null,
+			high: "high",
+			xhigh: null,
+			max: null,
+		};
+	}
 	if (/qwen3\.8/.test(n)) {
 		return {
 			off: "none",
@@ -243,6 +324,15 @@ export function builtinModelsThinkingLevelMap(id: string): ThinkingLevelMap | un
  *   them; the template defaults thinking OFF and has no `/no_think`
  *   priming, so a selector without verified `chat_template_kwargs`
  *   support would be dead. The GGUF/MTP/ROCmFP4 variants stay included
+ * - HyperCLOVAX / Gemma-3 / Qwen2.5 / Llama-3.2 / Qwen3 Instruct-2507 /
+ *   Coder / VL Loom cards — no thinking structure (2026-11-28 sync)
+ *
+ * The 2026-11-28 sync adds flint, inkling, laguna, mellum, nanbeige, sage,
+ * spark-x2.5/x2.6, glm-5.3 and k2-horizon; MiniCPM is extended to V-4.7.
+ * Loom always-on cards (Flint, LFM2.5-24B-A2B, Muse-Glimmer) remain
+ * included and get recipe-aware medium-only maps. The `recipe` argument is
+ * accepted for API symmetry; the regexes are recipe-independent (Loom ids
+ * carry the family name).
  *
  * Jan is the one static-always-on family that IS included — but only the
  * `v1` and `nano` lineages (`/^jan-(v1|nano)/`), which genuinely reason
@@ -256,25 +346,30 @@ export function builtinModelsThinkingLevelMap(id: string): ThinkingLevelMap | un
  * (a false positive would show a selector on a model that never thinks).
  *
  * All included families are verified in the fetched template of at least
- * one member (lemonade main @ 25a73ab, 2026-09-22). The catalog labels
+ * one member (2026-11-28 sync: lemonade 8b48e29f). The catalog labels
  * only some of these as `reasoning` (mostly the GGUF variants of
  * families whose vLLM variants are labelled), so this recovers the rest.
  */
-export function isBuiltinModelsThinkingFamily(id: string): boolean {
+export function isBuiltinModelsThinkingFamily(
+	id: string,
+	recipe?: string,
+): boolean {
 	const n = id.toLowerCase();
 	return (
 		/qwen3-(?!coder|next|vl|.*instruct-2507)/.test(n) ||
 		/qwen3\.[5-9]/.test(n) ||
 		/deepseek-v4/.test(n) ||
-		/minicpm(4\.1|5|[-_ ]?v-4\.[56]|-o-4\.5)/.test(n) ||
-		/glm-4\.[57]/.test(n) ||
+		/minicpm(4\.1|5|[-_ ]?v-4\.[5-7]|-o-4\.5)/.test(n) ||
+		/glm-4\.[57]|glm-5\.3/.test(n) ||
 		/nemotron-3/.test(n) ||
+		/k2-horizon/.test(n) ||
 		/^lfm2\.5(-| )/.test(n) ||
 		/promptbridge/.test(n) ||
 		/smollm3/.test(n) ||
 		/ornith/.test(n) ||
 		/gemma-?4(?![\w-]*-npu\b)/.test(n) ||
 		/cogito/.test(n) ||
+		/flint|inkling|laguna|mellum|nanbeige|sage|spark-x2\.[56]/.test(n) ||
 		/^jan-(v1|nano)/.test(n)
 	);
 }
