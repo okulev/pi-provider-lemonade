@@ -103,6 +103,7 @@ import type {
 	ExtensionContext,
 	SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 
 import type {
 	ApiKeyCredential,
@@ -111,7 +112,9 @@ import type {
 	Provider,
 	ProviderStreamOptions,
 	RefreshModelsContext,
+	SystemOneCompat,
 } from "@earendil-works/pi-ai";
+import { isModelType } from "@earendil-works/pi-ai";
 // pi's own OpenAI-compatible streaming implementation. Under pi, this
 // specifier is aliased to the host's bundled pi-ai (both install modes), so
 // the "openai-completions" backend always runs the host's own generation,
@@ -126,7 +129,30 @@ import {
 	stream,
 	streamSimple,
 } from "./lemonade-completions.ts";
-import { builtinModelsCompatHints, builtinModelsThinkingLevelMap, isBuiltinModelsThinkingFamily } from "./builtin-models-heuristics.ts";
+import { builtinImageModelHints, builtinModelsCompatHints, builtinModelsThinkingLevelMap, isBuiltinModelsThinkingFamily } from "./builtin-models-heuristics.ts";
+import {
+	CHAT_CLASSIFIER_API,
+	FIXED_CLASSIFIER_API,
+	SYSTEM_ONE_CLASSIFIER_API,
+	ZERO_SHOT_CLASSIFIER_API,
+	builtinFixedClassifierLabels,
+	classifyLemonadeClassifier,
+	createLemonadeClassifierModel,
+	discoverFixedClassifierLabels,
+	isLemonadeClassifierModel,
+	type LemonadeClassifierApi,
+	type LemonadeClassifierMode,
+	type LemonadeClassifierModel,
+	updateFixedClassifierLabels,
+} from "./lemonade-classifiers.ts";
+import {
+	API_IMAGE_API,
+	CHAT_IMAGE_API,
+	createLemonadeImageModel,
+	generateLemonadeImages,
+	isLemonadeImageModel,
+	type LemonadeImageModel,
+} from "./lemonade-images.ts";
 import {
 	DEFAULT_BEACON_MS,
 	probeServerStatus,
@@ -432,6 +458,9 @@ export interface LemonadeModel {
 	/** Documented payload, never read (see the interface doc). */
 	size?: number;
 	max_context_window?: number;
+	/** `/v1/models` context length; classifier discovery uses it (classifiers
+	 *  never query `/api/show` for context — its classifier context is often -1). */
+	context_length?: number;
 	/** Capabilities reported by the mandatory Ollama-compatible `/api/show`
 	 *  request — populated during discovery. A model is only included when this
 	 *  reports both `"completion"` and `"tools"`. */
@@ -451,8 +480,17 @@ export interface LemonadeModel {
 	update_available?: boolean;
 	/** Server-side capability/characteristic tags. Read only as the
 	 *  pre-filter oracle (skip `/api/show` for provable non-chat entries);
-	 *  capability detection itself still comes from `/api/show`. */
+	 *  capability detection itself still comes from `/api/show`. Image
+	 *  discovery also reads them (the deployment/capability oracle for
+	 *  image models — `image`, `edit`, `upscaling`, `video`, `3d`). */
 	labels?: string[];
+	/** Omni collection component model ids (`recipe: "collection.omni"`).
+	 *  Image discovery resolves their labels from the downloaded entries to
+	 *  decide image/edit/vision capability; chat discovery ignores them. */
+	components?: string[];
+	/** Recipe-specific options (`/v1/models`, e.g. sd-cpp `steps`/`width`).
+	 *  Declared for payload honesty; image discovery does not read them. */
+	recipe_options?: Record<string, unknown>;
 	/** Whether the model is currently pinned (from `GET /v1/health`).
 	 *  Populated during discovery; `true` models are sorted first. */
 	pinned?: boolean;
@@ -789,6 +827,265 @@ export function isChatCompletionLLM(m: LemonadeModel): boolean {
 	);
 }
 
+/** Cost rates from `/v1/models`; cloud models carry them, local models do not. */
+function lemonadeCostRates(m: LemonadeModel): {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+} {
+	return {
+		input:
+			m.cost_input_per_million != null && m.cost_input_per_million > 0
+				? m.cost_input_per_million
+				: 0,
+		output:
+			m.cost_output_per_million != null && m.cost_output_per_million > 0
+				? m.cost_output_per_million
+				: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+	};
+}
+
+/** Classifier context: `/v1/models` only (classifier `/api/show` is often -1
+ *  and reports no capabilities). Non-positive values fall back. */
+function classifierContextWindow(
+	m: LemonadeModel,
+	config: LemonadeConfig,
+): number {
+	const cw = m.context_length ?? m.max_context_window;
+	return !cw || cw <= 0 ? config.contextWindow : cw;
+}
+
+function hasLabel(m: LemonadeModel, label: string): boolean {
+	return m.labels?.some((entry) => entry.toLowerCase() === label) ?? false;
+}
+
+/** Native classifier type from `/v1/models` labels. Accepts the legacy
+ *  `classifier` label alias and gives `systemone` precedence over `zero-shot`. */
+export function classifierModeFor(
+	m: LemonadeModel,
+): LemonadeClassifierMode | undefined {
+	if (!hasLabel(m, "classification") && !hasLabel(m, "classifier")) {
+		return undefined;
+	}
+	if (hasLabel(m, "systemone")) return "systemone";
+	if (hasLabel(m, "zero-shot")) return "zero-shot";
+	return "fixed";
+}
+
+/** Whether the entry can be used as an LLM-as-classifier chat overlay. */
+function chatClassifierCandidate(
+	m: LemonadeModel,
+	show?: LemonadeModel,
+): boolean {
+	if (classifierModeFor(m)) return false;
+	return (
+		hasLabel(m, "chat") ||
+		show?.capabilities?.includes("completion") === true
+	);
+}
+
+/** Build classifier models from the raw downloaded `/v1/models` entries.
+ *
+ *  Native classifier entries come from labels; aliases are independent
+ *  entries (labels/recipe/downloaded/context/size inherited) and both target
+ *  and alias register. Chat-capable entries without a native classifier get a
+ *  chat-overlay classifier, including no-tools chat models and aliases.
+ */
+export function toClassifierModels(
+	downloaded: LemonadeModel[],
+	healthEnriched: LemonadeModel[] = [],
+	showEnriched: LemonadeModel[] = [],
+	config: LemonadeConfig,
+): LemonadeClassifierModel[] {
+	// `healthEnriched` contains every downloaded model; only entries with a
+	// defined `pinned` flag are actually loaded. Filtering by `pinned !== undefined`
+	// prevents unloaded classifier overlays from being marked `loaded: true`.
+	const loadedHealthById = new Map(
+		healthEnriched
+			.filter((m) => m.pinned !== undefined)
+			.map((m) => [m.id, m]),
+	);
+	const showById = new Map(showEnriched.map((m) => [m.id, m]));
+	const nativeIds = new Set<string>();
+	const classifiers: LemonadeClassifierModel[] = [];
+
+	const build = (
+		m: LemonadeModel,
+		mode: LemonadeClassifierMode,
+	): LemonadeClassifierModel => {
+		const health = loadedHealthById.get(m.id);
+		const recipe = m.recipe ?? health?.recipe;
+		const image =
+			hasLabel(m, "vision") ||
+			showById.get(m.id)?.capabilities?.includes("vision") === true;
+		const isNative = mode !== "chat";
+		const labels =
+			mode === "fixed" ? builtinFixedClassifierLabels(m.id) : undefined;
+		const compat: SystemOneCompat | undefined =
+			mode === "systemone" && image
+				? { imageInput: "images", sendImageOptInHeader: false }
+				: undefined;
+		return createLemonadeClassifierModel({
+			mode,
+			id: m.id,
+			name: sanitizeModelId(m.id),
+			provider: config.provider,
+			baseUrl: config.baseUrl + "/v1",
+			input: image ? ["text", "image"] : ["text"],
+			cost:
+				mode === "chat"
+					? lemonadeCostRates(m)
+					: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: classifierContextWindow(m, config),
+			...(recipe ? { recipe } : {}),
+			...(isNative && labels ? { labels } : {}),
+			...(m.size !== undefined && m.size > 0 ? { modelSizeGB: m.size } : {}),
+			...(health ? { loaded: true } : {}),
+			...(health?.pinned === true ? { pinned: true } : {}),
+			...(compat ? { compat } : {}),
+		});
+	};
+
+	for (const m of downloaded) {
+		const mode = classifierModeFor(m);
+		if (!mode) continue;
+		nativeIds.add(m.id);
+		classifiers.push(build(m, mode));
+	}
+	for (const m of downloaded) {
+		if (nativeIds.has(m.id)) continue;
+		if (!chatClassifierCandidate(m, showById.get(m.id))) continue;
+		classifiers.push(build(m, "chat"));
+	}
+	return classifiers;
+}
+
+/** Resolve an Omni collection's component entries: the planner is the first
+ *  `chat` component, the image component is the first `image`/
+ *  `image-generation`/`diffusion` component. Returns `undefined` when the
+ *  collection has no image component (not an image model) or when the
+ *  component entries are unavailable. */
+function omniImageComponents(
+	m: LemonadeModel,
+	downloadedById: Map<string, LemonadeModel>,
+): { vision: boolean; edit: boolean } | undefined {
+	const components = Array.isArray(m.components)
+		? m.components
+				.map((id) => downloadedById.get(id))
+				.filter((entry): entry is LemonadeModel => entry !== undefined)
+		: [];
+	if (components.length === 0) return undefined;
+	const planner = components.find((component) => hasLabel(component, "chat"));
+	const imageComponent = components.find(
+		(component) =>
+			hasLabel(component, "image") ||
+			hasLabel(component, "image-generation") ||
+			hasLabel(component, "diffusion"),
+	);
+	if (!imageComponent) return undefined;
+	return {
+		vision: planner ? hasLabel(planner, "vision") : false,
+		edit: components.some((component) => hasLabel(component, "edit")),
+	};
+}
+
+/** Build native image models from the raw downloaded `/v1/models` entries.
+ *
+ *  Omni collections (`collection.omni`) become `lemonade-image-chat` models;
+ *  `image` deployments become `lemonade-image` models. Upscaling/video/3D
+ *  entries are classified by the heuristics but not registered here, and a
+ *  model labelled both `image` and `video` counts as an image model (Lemonade
+ *  routes on `image` when both labels are present). Label-less `sd-cpp`
+ *  entries are image models by the recipe's documented default.
+ *
+ *  Ordering (the only discoverability aid — pi has no runtime image-model
+ *  default): chat-image → API edit-capable → API generation-only; within a
+ *  rank pinned → loaded → suggested → id.
+ */
+export function toImageModels(
+	downloaded: LemonadeModel[],
+	healthEnriched: LemonadeModel[] = [],
+	config: LemonadeConfig,
+): LemonadeImageModel[] {
+	const downloadedById = new Map(downloaded.map((m) => [m.id, m]));
+	// `healthEnriched` carries every downloaded entry; `pinned !== undefined`
+	// means the model is loaded (pinned true or loaded-but-not-pinned).
+	const loadedHealthById = new Map(
+		healthEnriched
+			.filter((m) => m.pinned !== undefined)
+			.map((m) => [m.id, m]),
+	);
+	const built: Array<{
+		model: LemonadeImageModel;
+		rank: number;
+		pinned: boolean;
+		loaded: boolean;
+		suggested: boolean;
+		id: string;
+	}> = [];
+
+	for (const m of downloaded) {
+		const hints = builtinImageModelHints(m.id, m.recipe, m.labels);
+		const kind =
+			hints?.kind ??
+			// Label-less older servers: the sd-cpp recipe's documented
+			// default deployment mode is `image`.
+			(m.recipe === "sd-cpp" && !(m.labels ?? []).length
+				? "api-image"
+				: undefined);
+		if (kind !== "chat-image" && kind !== "api-image") continue;
+
+		let input: ("text" | "image")[] = ["text"];
+		if (kind === "chat-image") {
+			const components = omniImageComponents(m, downloadedById);
+			if (!components) continue;
+			if (components.vision) input = ["text", "image"];
+		} else if (hints?.edit === true) {
+			input = ["text", "image"];
+		}
+
+		const health = loadedHealthById.get(m.id);
+		const api =
+			kind === "chat-image"
+				? CHAT_IMAGE_API
+				: API_IMAGE_API;
+		built.push({
+			model: createLemonadeImageModel({
+				id: m.id,
+				name: sanitizeModelId(m.id),
+				api,
+				provider: config.provider,
+				baseUrl: config.baseUrl + "/v1",
+				input,
+				output: kind === "chat-image" ? ["text", "image"] : ["image"],
+				cost: lemonadeCostRates(m),
+			}),
+			rank:
+				kind === "chat-image"
+					? 0
+					: hints?.edit === true
+						? 1
+						: 2,
+			pinned: health?.pinned === true,
+			loaded: health !== undefined,
+			suggested: m.suggested === true,
+			id: m.id,
+		});
+	}
+
+	built.sort((a, b) => {
+		if (a.rank !== b.rank) return a.rank - b.rank;
+		if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+		if (a.loaded !== b.loaded) return a.loaded ? -1 : 1;
+		if (a.suggested !== b.suggested) return a.suggested ? -1 : 1;
+		return a.id.toLowerCase().localeCompare(b.id.toLowerCase());
+	});
+	return built.map((entry) => entry.model);
+}
+
 /**
  * Map one `/v1/models` entry to a pi `Model<"openai-completions">`.
  *
@@ -852,16 +1149,8 @@ export function toModel(
 	// 0 would otherwise zero out `contextWindow` and the output cap.
 	const ctx = !cw || cw <= 0 ? config.contextWindow : cw;
 
-	// Cost fields from /v1/models; cloud models carry
-	// cost_input_per_million / cost_output_per_million from discovery.
-	const costInput =
-		m.cost_input_per_million != null && m.cost_input_per_million > 0
-			? m.cost_input_per_million
-			: 0;
-	const costOutput =
-		m.cost_output_per_million != null && m.cost_output_per_million > 0
-			? m.cost_output_per_million
-			: 0;
+	// Cost rates from /v1/models; cloud models carry them, local models do not.
+	const costRates = lemonadeCostRates(m);
 
 	// Reasoning detection: the `thinking` capability is the per-model
 	// signal. The catalog-level `assumeThinking` (set by `discoverModels`
@@ -930,7 +1219,7 @@ export function toModel(
 		input: m.capabilities?.includes("vision")
 			? ["text", "image"]
 			: ["text"],
-		cost: { input: costInput, output: costOutput, cacheRead: 0, cacheWrite: 0 },
+		cost: costRates,
 		contextWindow: ctx,
 		maxTokens: Math.max(1, Math.min(config.maxOutputTokens, ctx)),
 		compat: {
@@ -1312,6 +1601,15 @@ export async function discoverModels(
 	credentialKey?: string,
 ): Promise<{
 	models: Model<"openai-completions">[];
+	/** Native classifier models (SystemOne / zero-shot / fixed) and the chat
+	 *  overlay. Discovery is label-driven; `/api/show` is never used for
+	 *  classifier capabilities or context. */
+	classifiers: LemonadeClassifierModel[];
+	/** Native image models (API image models + Omni chat-image collections).
+	 *  Built from the raw `/v1/models` entries + health; `/api/show` is never
+	 *  used for image capabilities, so they survive a chat `/api/show`
+	 *  failure. */
+	images: LemonadeImageModel[];
 	/** Transport/HTTP/parse failure — the caller keeps the `discovery-failed` model. */
 	error?: string;
 	/** The server answered but has nothing usable: `"no-downloaded"` when no
@@ -1321,6 +1619,11 @@ export async function discoverModels(
 	empty?: "no-downloaded" | "no-capable";
 }> {
 	let entries: LemonadeModel[];
+	let rawEntries: LemonadeModel[] = [];
+	let healthEnriched: LemonadeModel[] = [];
+	let showEnriched: LemonadeModel[] = [];
+	let classifierModels: LemonadeClassifierModel[] = [];
+	let imageModels: LemonadeImageModel[] = [];
 	const deadline = composeSignal(
 		signal,
 		config.discoveryTimeoutMs ?? DEFAULT_DISCOVERY_TIMEOUT_MS,
@@ -1370,11 +1673,19 @@ export async function discoverModels(
 				(m as LemonadeModel).id.length > 0 &&
 				(m as LemonadeModel).downloaded === true, // only locally-present models
 		);
+		rawEntries = entries;
 		// The server answered successfully — an empty catalog is the honest state,
 		// not a transport failure. Reporting it as one would make `refreshModels`
 		// keep the last-known-good list forever, so deleting every model could
 		// never clear pi's catalog.
-		if (entries.length === 0) return { models: [], empty: "no-downloaded" };
+		if (entries.length === 0) {
+			return {
+				models: [],
+				classifiers: [],
+				images: [],
+				empty: "no-downloaded",
+			};
+		}
 
 		// 2. Fetch /v1/health to enrich with pinned status, and query
 		//    /api/show for capabilities — both in parallel.
@@ -1385,11 +1696,21 @@ export async function discoverModels(
 		//    label-less entry on an older server — is probed as before, and
 		//    `/api/show` remains the authority that decides inclusion.
 		const candidates = entries.filter((m) => !cannotQualifyViaLabels(m));
-		const [healthEnriched, showEnriched] = await Promise.all([
+		[healthEnriched, showEnriched] = await Promise.all([
 			fetchHealthEnrichment(entries, fetchUrl, deadline.signal),
 			fetchOllamaCapabilities(candidates, fetchUrl, deadline.signal),
 		]);
 		const healthById = new Map(healthEnriched.map((h) => [h.id, h]));
+		classifierModels = toClassifierModels(
+			rawEntries,
+			healthEnriched,
+			showEnriched,
+			config,
+		);
+		// Image models are built from the raw entries + health only: `/api/show`
+		// is not an image capability source, so a chat probe failure must not
+		// remove them.
+		imageModels = toImageModels(rawEntries, healthEnriched, config);
 		entries = showEnriched.map((showEntry) => {
 			const healthEntry = healthById.get(showEntry.id);
 			return {
@@ -1441,14 +1762,41 @@ export async function discoverModels(
 							: " (no capabilities could be determined)"),
 				);
 			}
-			return { models: [], empty: "no-capable" };
+			return {
+				models: [],
+				classifiers: classifierModels,
+				images: imageModels,
+				empty: "no-capable",
+			};
 		}
 
 		// 4. Sort: pinned → loaded → downloaded (non-cloud) → downloaded (cloud).
 		entries = sortModels(entries);
 	} catch (err) {
 		const reason = err instanceof Error ? err.message : String(err);
-		return { models: fallbackModels(config), error: reason };
+		const fallbackClassifiers =
+			classifierModels.length > 0
+				? classifierModels
+				: rawEntries.length > 0
+					? toClassifierModels(
+							rawEntries,
+							healthEnriched,
+							showEnriched,
+							config,
+						)
+					: [];
+		const fallbackImages =
+			imageModels.length > 0
+				? imageModels
+				: rawEntries.length > 0
+					? toImageModels(rawEntries, healthEnriched, config)
+					: [];
+		return {
+			models: fallbackModels(config),
+			classifiers: fallbackClassifiers,
+			images: fallbackImages,
+			error: reason,
+		};
 	} finally {
 		// The deadline timer is ref'd: leaving it running would keep the process
 		// (or a test runner) alive for the rest of the budget after discovery ends.
@@ -1461,7 +1809,7 @@ export async function discoverModels(
 	// default rather than stripping the thinking toggle from every model.
 	const assumeThinking = !entries.some((m) => m.capabilities?.includes("thinking"));
 	const models = entries.map((m) => toModel(m, config, { assumeThinking }));
-	return { models };
+	return { models, classifiers: classifierModels, images: imageModels };
 }
 
 // ── credential resolution ────────────────────────────────────────────────────
@@ -1570,6 +1918,57 @@ function resolveApiKey(
 	};
 }
 
+// ── classifier tools ─────────────────────────────────────────────────────────
+
+const classifierDescriptorSchema = Type.Object({
+	mode: Type.String(),
+	labelsSource: Type.String(),
+	labels: Type.Optional(Type.Array(Type.String())),
+	recipe: Type.Optional(Type.String()),
+	questionTypes: Type.Array(Type.String()),
+	instructions: Type.String(),
+	usage: Type.Boolean(),
+	generatesTokens: Type.Boolean(),
+	requestsPerQuestion: Type.Boolean(),
+	latencyHint: Type.String(),
+	costHint: Type.String(),
+	modelSizeGB: Type.Optional(Type.Number()),
+	loaded: Type.Optional(Type.Boolean()),
+	pinned: Type.Optional(Type.Boolean()),
+});
+
+const classifierCatalogOutputSchema = Type.Object({
+	classifiers: Type.Array(
+		Type.Object({
+			provider: Type.String(),
+			id: Type.String(),
+			name: Type.String(),
+			api: Type.String(),
+			recipe: Type.Optional(Type.String()),
+			input: Type.Array(Type.String()),
+			contextWindow: Type.Number(),
+			cost: Type.Object({
+				input: Type.Number(),
+				output: Type.Number(),
+				cacheRead: Type.Number(),
+				cacheWrite: Type.Number(),
+			}),
+			lemonadeClassifier: classifierDescriptorSchema,
+		}),
+	),
+});
+
+const fixedLabelsParamsSchema = Type.Object({
+	model: Type.String({
+		description: "Fixed-label classifier model id (provider is the Lemonade provider)",
+	}),
+});
+
+const fixedLabelsOutputSchema = Type.Object({
+	labels: Type.Array(Type.String()),
+	scores: Type.Optional(Type.Record(Type.String(), Type.Number())),
+});
+
 // ── extension factory ────────────────────────────────────────────────────────
 
 export default async function (pi: ExtensionAPI) {
@@ -1623,6 +2022,8 @@ export default async function (pi: ExtensionAPI) {
 	// Current discovered catalog. `refreshModels` retains the last-known-good
 	// list on failure and persists successful fetches through the provider store.
 	let currentModels = initial.models;
+	let currentImages = initial.images;
+	let currentClassifiers = initial.classifiers;
 
 	// A malformed persisted catalog entry is reported once per extension load:
 	// the flag lives in this factory's closure, so it dedupes the repeated
@@ -1889,6 +2290,11 @@ export default async function (pi: ExtensionAPI) {
 			},
 		},
 		getModels: () => currentModels,
+		getAllModels: () => [...currentModels, ...currentImages, ...currentClassifiers],
+		generateImages: (model, context, options) =>
+			generateLemonadeImages(model, context, options),
+		classify: (model, context, options) =>
+			classifyLemonadeClassifier(model, context, options),
 		/** Live re-discovery: pi calls this during model refresh and /reload,
 		 *  so new downloads appear without a process restart. On a discovery
 		 *  failure the last-known-good catalog is retained (the restore phase
@@ -1912,14 +2318,32 @@ export default async function (pi: ExtensionAPI) {
 			// `context.stored` is a read-only ModelsStoreEntry snapshot.
 			const storedModels = context.stored?.models;
 			if (Array.isArray(storedModels)) {
-				const restored = storedModels.filter(
+				const restoredChat = storedModels.filter(
 					(m): m is Model<"openai-completions"> =>
 						m.provider === config.provider && m.api === "openai-completions",
+				);
+				const restoredClassifiers = storedModels.filter(
+					(m): m is LemonadeClassifierModel =>
+						m.provider === config.provider && isLemonadeClassifierModel(m),
+				);
+				const restoredImages = storedModels.filter(
+					(m): m is LemonadeImageModel =>
+						m.provider === config.provider && isLemonadeImageModel(m),
 				);
 				if (
 					!(await context.publish({
 						update: () => {
-							currentModels = restored;
+							currentModels = restoredChat;
+							// Keep the live initial classifier/image catalog when an older
+							// stored entry has no models of that type; a later network
+							// refresh publishes the authoritative list (including an empty
+							// one after deletion).
+							if (restoredClassifiers.length > 0) {
+								currentClassifiers = restoredClassifiers;
+							}
+							if (restoredImages.length > 0) {
+								currentImages = restoredImages;
+							}
 						},
 					}))
 				)
@@ -1963,7 +2387,7 @@ export default async function (pi: ExtensionAPI) {
 			}
 			const discoveryBaseUrl = overrideUrl ?? credentialUrl ?? config.baseUrl;
 			const discoveryConfig = { ...config, baseUrl: discoveryBaseUrl };
-			const { models, error } = await discoverModels(
+			const { models, classifiers, images, error } = await discoverModels(
 				discoveryConfig,
 				fetch,
 				context.signal,
@@ -1989,9 +2413,14 @@ export default async function (pi: ExtensionAPI) {
 			// published, in memory (and `update: () => { currentModels; }` was a
 			// no-op expression statement, so the publish path never assigned at all).
 			const published = await context.publish({
-				persist: { models, checkedAt: Date.now() },
+				persist: {
+					models: [...models, ...images, ...classifiers],
+					checkedAt: Date.now(),
+				},
 				update: () => {
 					currentModels = models;
+					currentImages = images;
+					currentClassifiers = classifiers;
 				},
 			});
 			// A newer refresh won: keep its in-memory catalog, change nothing.
@@ -2032,6 +2461,126 @@ export default async function (pi: ExtensionAPI) {
 					}),
 	} as Provider<"openai-completions">);
 
+	pi.registerTool({
+		name: "lemonade_classifier_catalog",
+		label: "Lemonade classifier catalog",
+		// Codemode/extension exposure: callable from scripts and extensions,
+		// but never declared in the model's tool list (keeps user sessions
+		// unpolluted by the classifier catalog surface).
+		exposure: "codemode",
+		description:
+			"List Lemonade classifier models with their lemonadeClassifier descriptor. " +
+			"Use it to inspect mode, labels, question types, instructions, usage, " +
+			"generation, batching and latency/cost hints before choosing a classifier.",
+		parameters: Type.Object({}),
+		outputSchema: classifierCatalogOutputSchema,
+		async execute() {
+			const classifiers = currentClassifiers.map((model) => ({
+				provider: model.provider,
+				id: model.id,
+				name: model.name,
+				api: model.api,
+				...(model.lemonadeClassifier.recipe
+					? { recipe: model.lemonadeClassifier.recipe }
+					: {}),
+				input: [...model.input],
+				contextWindow: model.contextWindow,
+				cost: {
+					input: model.cost.input,
+					output: model.cost.output,
+					cacheRead: model.cost.cacheRead,
+					cacheWrite: model.cost.cacheWrite,
+				},
+				lemonadeClassifier: {
+					...model.lemonadeClassifier,
+					...(model.lemonadeClassifier.labels
+						? { labels: [...model.lemonadeClassifier.labels] }
+						: {}),
+				},
+			}));
+			return {
+				content: [
+					{ type: "text", text: JSON.stringify({ classifiers }) },
+				],
+				structuredContent: { classifiers },
+				details: {},
+			};
+		},
+	});
+
+	pi.registerTool({
+		name: "lemonade_fixed_classifier_labels",
+		label: "Lemonade fixed classifier labels",
+		exposure: "codemode",
+		description:
+			"Probe a fixed-label Lemonade classifier for its label names. " +
+			"Calls /v1/classify once with a neutral input and caches the labels " +
+			"in the model descriptor; may load the classifier model.",
+		parameters: fixedLabelsParamsSchema,
+		outputSchema: fixedLabelsOutputSchema,
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+			const model = currentClassifiers.find(
+				(candidate) => candidate.id === params.model,
+			);
+			const error = (
+				message: string,
+			): {
+				content: Array<{ type: "text"; text: string }>;
+				structuredContent: { labels: string[]; scores: Record<string, number> };
+				details: Record<string, never>;
+				isError: true;
+			} => ({
+				content: [{ type: "text", text: message }],
+				structuredContent: { labels: [], scores: {} },
+				details: {},
+				isError: true,
+			});
+			if (!model) {
+				return error(`No classifier model "${params.model}"`);
+			}
+			if (model.api !== FIXED_CLASSIFIER_API) {
+				return error(
+					`${model.id} is not a fixed-label classifier (api ${model.api})`,
+				);
+			}
+			let apiKey = config.apiKey;
+			let baseUrl = model.baseUrl;
+			try {
+				const auth = await ctx.modelRegistry.getProviderAuth(config.provider);
+				if (auth?.auth?.apiKey) apiKey = auth.auth.apiKey;
+				if (auth?.auth?.baseUrl) baseUrl = auth.auth.baseUrl;
+			} catch {
+				// Fall back to the configured key/base; the probe is still useful.
+			}
+			const probeModel: LemonadeClassifierModel = { ...model, baseUrl };
+			try {
+				const result = await discoverFixedClassifierLabels(probeModel, {
+					apiKey,
+					signal,
+				});
+				updateFixedClassifierLabels(model, result.labels);
+				return {
+					content: [
+						{
+							type: "text",
+							text: JSON.stringify({
+								labels: result.labels,
+								scores: result.scores,
+							}),
+						},
+					],
+					structuredContent: {
+						labels: result.labels,
+						scores: result.scores,
+					},
+					details: {},
+				};
+			} catch (err) {
+				return error(err instanceof Error ? err.message : String(err));
+			}
+		},
+	});
+
 	// A transport failure registers the `discovery-failed` model — the model
 	// name itself is the signal, so there is no separate startup notice
 	// (the cause and remedy used to be warned here; the warning was removed
@@ -2043,12 +2592,22 @@ export default async function (pi: ExtensionAPI) {
 	// looks like a "wrong server" error much later.
 	const notices: string[] = [...config.warnings, ...fileConfig.warnings];
 	if (initial.empty) {
+		const classifierNote =
+			initial.classifiers.length > 0
+				? ` ${initial.classifiers.length} classifier model(s) are available to codemode and extensions.`
+				: "";
+		const imageNote =
+			initial.images.length > 0
+				? ` ${initial.images.length} image model(s) are available to codemode and extensions.`
+				: "";
 		notices.push(
 			`Lemonade at ${discoveryBaseUrl}/v1 is reachable but has ` +
 				(initial.empty === "no-capable"
 					? "no model reporting the completion and tools capabilities"
 					: "no downloaded models") +
-				`. Registered provider "${config.provider}" with no models — download one and run /reload.`,
+				`. Registered provider "${config.provider}" with no chat models — download one and run /reload.` +
+				classifierNote +
+				imageNote,
 		);
 	}
 	// When a discovery-notice handler is registered (config/file warnings or

@@ -19,6 +19,12 @@
  * Vision is intentionally **not** heurised here: the `vision` capability
  * from `/api/show` is the only trustworthy signal (a user model with a
  * builtin-like id may have no `mmproj` companion).
+ *
+ * Image models are heurised here too (the general heuristics module — no
+ * separate image file): live `/v1/models` labels are the discovery oracle,
+ * but builtin-family rules correct stale/incomplete labels (e.g. an edit
+ * capability the live label omits). Upscaling/video/3D entries are classified
+ * for coverage but are not registered as native image models.
  */
 import type {
 	ChatTemplateKwargValue,
@@ -372,4 +378,127 @@ export function isBuiltinModelsThinkingFamily(
 		/flint|inkling|laguna|mellum|nanbeige|sage|spark-x2\.[56]/.test(n) ||
 		/^jan-(v1|nano)/.test(n)
 	);
+}
+
+/**
+ * Image-model capability hints for one model id.
+ *
+ * Every builtin image/Omni/upscale/video/3D entry has a verdict here (the
+ * coverage test asserts it). The verdicts come from the builtin catalog labels
+ * plus live endpoint verification where labels are stale or incomplete.
+ *
+ * - `chat-image` — an Omni collection (`collection.omni`); the runtime
+ *   `components` array decides image/edit/vision, so it is registered as a
+ *   chat-image model, not an API image model.
+ * - `api-image` — served by `/v1/images/generations` and `/v1/images/edits`
+ *   (the `edit` flag says whether the model is a genuine instruction editor).
+ * - `upscale` — an upscaling model (`upscaling` + `on-demand`), classified
+ *   for coverage but not registered natively (no `/v1/images/upscale`
+ *   adapter yet).
+ * - `video` / `3d` — separate modalities, classified only.
+ *
+ * Builtin ids win over live labels (labels can omit `edit`, or an older
+ * server can carry no labels at all). Non-builtin ids fall back to the live
+ * labels: `upscaling`/`on-demand` → upscale, `image` → api-image with
+ * `edit` from the label, `video`-only → video, `3d` → 3d. The same
+ * best-effort caveat as the chat hints: a user model sharing a builtin id
+ * pattern can mismatch.
+ */
+export interface BuiltinImageModelHints {
+	kind?: "chat-image" | "api-image" | "upscale" | "video" | "3d";
+	edit?: boolean;
+	source: "builtin" | "labels";
+}
+
+/**
+ * Image-model capability hints for a model id.
+ *
+ * Edit verdicts (builtin catalog + live endpoint tests, 2026-11-29 sync):
+ *
+ * - `flux-2-klein-*` — genuine image editors (generation/edit/multi-reference/
+ *   `n=2`/PNG-mask verified on Flux-2-Klein-9B-GGUF; the 4B/4B-TheNoise/
+ *   9B-TheNoise variants also verified).
+ * - `qwen-image-2.1-*` — genuine image editor (verified on
+ *   Qwen-Image-2.1-Turbo-INT8).
+ * - `krea-2-*`, `moss-image-*` — live endpoint verdict: `/v1/images/edits`
+ *   returns HTTP 500, so generation-only in practice despite the builtin
+ *   `edit` label.
+ * - `h3-image-*` — genuine image editor (verified; multi-reference/`n=2`/
+ *   mask/empty-prompt pass).
+ * - `qwen-image-2512-*` and the older `qwen-image-gguf` — generation-only in
+ *   practice: `/v1/images/edits` accepts the request but returns near-copies
+ *   for synthetic shapes (natural-image edits are unreliable); `input` stays
+ *   text-only.
+ * - `sd-turbo*`, `sdxl-*`, `sd-1.5*`, `z-image-*`, `anima-*` — generation
+ *   only.
+ *
+ * Upscaling/video/3D entries are classified but not registered as native
+ * image models (`upscale`/`video`/`3d`).
+ */
+export function builtinImageModelHints(
+	id: string,
+	recipe?: string,
+	labels?: string[],
+): BuiltinImageModelHints | undefined {
+	const n = id.toLowerCase();
+	const liveLabels = (labels ?? []).map((label) => label.toLowerCase());
+	// Omni collections: recipe is the authoritative signal; the id fallback
+	// covers builtin collections served by a server that omitted the recipe.
+	if (recipe?.toLowerCase() === "collection.omni") {
+		return { kind: "chat-image", source: "builtin" };
+	}
+	if (/lmx-omni|rpg-halotales/.test(n)) {
+		return { kind: "chat-image", source: "builtin" };
+	}
+	// Upscaling families (`upscaling` + `on-demand`) — classified, not native.
+	if (/real-esrgan|lsdir|nmkd|remacri/.test(n)) {
+		return { kind: "upscale", source: "builtin" };
+	}
+	// Video/3D families — separate modalities. A model carrying both `image`
+	// and `video` labels serves image (Lemonade routes on `image` when both
+	// are present), so the builtin video rule yields to the image label.
+	if (/^wan2|ltx-2/.test(n) && !liveLabels.includes("image")) {
+		return { kind: "video", source: "builtin" };
+	}
+	if (/trellis/.test(n)) {
+		return { kind: "3d", source: "builtin" };
+	}
+	// API image models. Specific families first: the generic qwen-image rule
+	// would otherwise shadow the edit-capable Qwen-Image-2.1.
+	if (/flux-2-klein/.test(n)) {
+		return { kind: "api-image", edit: true, source: "builtin" };
+	}
+	if (/qwen-image-2\.1/.test(n)) {
+		return { kind: "api-image", edit: true, source: "builtin" };
+	}
+	if (/h3-image/.test(n)) {
+		return { kind: "api-image", edit: true, source: "builtin" };
+	}
+	if (/krea-2|moss-image/.test(n)) {
+		return { kind: "api-image", edit: false, source: "builtin" };
+	}
+	if (/qwen-image-2512|qwen-image/.test(n)) {
+		return { kind: "api-image", edit: false, source: "builtin" };
+	}
+	if (/sd-turbo|sdxl|sd-1\.5|z-image|^anima/.test(n)) {
+		return { kind: "api-image", edit: false, source: "builtin" };
+	}
+
+	if (liveLabels.includes("upscaling") || liveLabels.includes("on-demand")) {
+		return { kind: "upscale", source: "labels" };
+	}
+	if (liveLabels.includes("image")) {
+		return {
+			kind: "api-image",
+			edit: liveLabels.includes("edit"),
+			source: "labels",
+		};
+	}
+	if (liveLabels.includes("video")) {
+		return { kind: "video", source: "labels" };
+	}
+	if (liveLabels.includes("3d")) {
+		return { kind: "3d", source: "labels" };
+	}
+	return undefined;
 }

@@ -1,6 +1,6 @@
 {
   "name": "pi-provider-lemonade",
-  "version": "1.4.4",
+  "version": "1.5.0",
   "description": "Pi model provider that auto-discovers models from a Lemonade Server and integrates them into Pi via the server's OpenAI-compatible API",
   "type": "module",
   "license": "MIT",
@@ -27,6 +27,8 @@
     "src/index.ts",
     "src/builtin-models-heuristics.ts",
     "src/lemonade-completions.ts",
+    "src/lemonade-classifiers.ts",
+    "src/lemonade-images.ts",
     "src/pi-ai-compat",
     "src/server-scan.ts",
     "README.md",

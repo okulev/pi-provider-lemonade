@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-11-29
+
+### Added (experimental)
+
+- **classifier models:** Lemonade classifier models are auto-discovered — dedicated decision, zero-shot and fixed-label classifiers — and exposed to codemode, extensions and the SDK.
+  - any chat model is exposed as a classifier through a chat-model adapter, in addition to the dedicated classifiers.
+- **image models:** Native Lemonade image models are auto-discovered; generation and editing are available to codemode, extensions and the SDK.
+  - image-capable chat models (Omni collections) are exposed through a chat-image adapter, in addition to the native image models.
+- **model heuristics:** Builtin image-model edit verdicts: Flux-2-Klein, Qwen-Image-2.1 and H3-Image are editable; SD, SDXL, SD-1.5, Z-Image, Anima, Qwen-Image-2512, Krea-2 and MOSS are generation-only.
+- **classifier models:** Classifier tools (`lemonade_classifier_catalog`, `lemonade_fixed_classifier_labels`) are codemode-only — callable from scripts and extensions, but not declared in normal chat tool lists.
+
 ## [1.4.4] - 2026-11-28
 
 ### Changed
@@ -653,6 +664,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Lemonade expects a `"system"` role rather than `"developer"`.
 - **HTTPS not supported** — the base URL always uses `http://`.
 
+[1.5.0]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.4...v1.5.0
 [1.4.4]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.2...v1.4.3
 [1.4.2]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.1...v1.4.2

@@ -7,7 +7,7 @@ model there, and it shows up in pi's `/model` list. No `models.json` editing.
 
 ## What you need
 
-- [pi](https://pi.dev) installed (verified with pi 1.6.0; on a newer pi
+- [pi](https://pi.dev) installed (verified with pi 1.7.0; on a newer pi
   release, streaming should still work — and if it misbehaves, see
   [Troubleshooting](#troubleshooting) for a one-line switch).
 - [Lemonade Server](https://lemonade-server.ai) installed and running, with at
@@ -52,6 +52,118 @@ Notes:
   thinking-level selector. This is configured automatically per model family;
   if a specific model's toggle misbehaves, you can override it in
   `models.json` (see [Fine-tuning models](#fine-tuning-models)).
+
+## Classifier models (experimental)
+
+Lemonade classifier models are also discovered automatically and exposed as
+pi `classifier` models. They do not appear in `/model`; pi reaches them from
+codemode scripts, extensions, and virtual models.
+
+> **Experimental:** classifier support, the `lemonadeClassifier` descriptor
+> fields, and the classifier tools (`lemonade_classifier_catalog`,
+> `lemonade_fixed_classifier_labels`) may change in future versions without
+> compatibility guarantees.
+
+Supported Lemonade classifier forms:
+
+| Mode | Lemonade model | pi API | Notes |
+| --- | --- | --- | --- |
+| `systemone` | decision models such as Laya-GGUF | `typesafe-system-one` | typed choice/score/bool questions with instructions; optional image input |
+| `zero-shot` | LFM2 prompt-router ONNX | `lemonade-classify-zero-shot` | labels come from the question; instructions are prefixed to the input |
+| `fixed` | BERT-style encoder classifiers | `lemonade-classify-fixed` | model-defined labels; choice-only unless the labels support score/bool |
+| `chat` | any chat model | `lemonade-classify-chat` | one chat completion per question; flexible but slower and costlier |
+
+Codemode example:
+
+```js
+const laya = await models.getModelOfType("classifier", "lemonade", "Laya-GGUF");
+const result = await models.classify(laya, {
+  state: { message: "I was charged twice" },
+  questions: {
+    route: {
+      type: "choice",
+      instructions: "Which team should handle this?",
+      criteria: { billing: "Billing", shipping: "Shipping" },
+    },
+  },
+});
+if (result.stopReason !== "stop") return result.errorMessage;
+const route = result.answers.route;
+text(`${route.choice} (${Math.round(route.confidence * 100)}%)`);
+```
+
+For fixed-label models, use `lemonade_fixed_classifier_labels({ model })` to
+learn the model's label names. `lemonade_classifier_catalog` is available for
+extended descriptor information; the model list already carries the
+`lemonadeClassifier` descriptor. Both classifier tools have codemode exposure,
+so they are callable from scripts and extensions but are not declared in the
+model's tool list (no user-session tool pollution).
+
+Classifier discovery is label-driven; classifier models are not queried through
+`/api/show`. To try classifier support, download
+`Laya-GGUF` (SystemOne), `LFM2.5-Encoder-350M-Prompt-Router-ONNX` (zero-shot)
+and `openmed-privacy-filter-multilingual-v2-onnx` (fixed-label) with the
+Lemonade app or CLI.
+
+## Image models (experimental)
+
+Downloaded Lemonade image models are also discovered automatically and exposed
+as pi `image` models. Like classifiers, they do not appear in `/model`; pi
+reaches them from codemode scripts, extensions, and the SDK. To try image
+support, download `LMX-Omni-5.5B-Lite` with the Lemonade app or CLI: it includes
+both the chat-image Omni model and its SD-Turbo component as a native API image
+model. SD-Turbo is generation-only (no edit). For image editing, download the
+larger `LMX-Omni-52B-Halo`: its Flux-2-Klein-9B-GGUF component supports generation
+and editing. The image component of an Omni collection can be installed
+separately — download `Flux-2-Klein-9B-GGUF` on its own if you only need the
+native image model.
+
+> **Experimental:** image generation and editing support, the two Lemonade
+> image APIs, and the id-based image-capability heuristics may change in future
+> versions without compatibility guarantees. Upscaling, variations, video, and
+> 3D are not native image models.
+
+Image generation and editing work through two surfaces:
+
+| Lemonade model | pi API | Endpoints | Notes |
+| --- | --- | --- | --- |
+| `image` deployment (e.g. SD-Turbo, Flux-2-Klein) | `lemonade-image` | `/v1/images/generations`, `/v1/images/edits` | text-to-image; models labelled `edit` also accept input images |
+| Omni collection (`collection.omni`) | `lemonade-image-chat` | `/v1/chat/completions` | text and images in, text and generated images out |
+
+Codemode example:
+
+```js
+const sd = await models.getModelOfType("image", "lemonade", "SD-Turbo");
+const result = await models.generateImages(sd, {
+  input: [{ type: "text", text: "a red fox in the snow, watercolor" }],
+});
+if (result.stopReason !== "stop") return result.errorMessage;
+for (const block of result.output) if (block.type === "image") image(block);
+```
+
+Extensions use `ctx.modelRegistry.generateImages()`. The model list is ordered
+with chat-capable Omni collections first, then edit-capable models, then
+generation-only models; pinned and loaded models come first inside each group.
+
+The generic `size` and `aspectRatio` options are mapped to Lemonade's
+`WIDTHxHEIGHT`. When `size` is omitted, text-to-image requests use the model's
+own size, else `512x512`; edits use the first reference image's size, scaled
+down to fit the model's `soft_pixel_cap` (2048x2048 pixels unless the model sets
+one). `aspectRatio` alone is applied to a 1024x1024 base. Lemonade-specific
+options ride in `metadata`:
+
+| Key | Meaning |
+| --- | --- |
+| `n` | Number of images to generate. Defaults to `1`; edits accept `1`–`10`. |
+| `steps` | Number of inference steps; lower is faster, higher can improve quality. Defaults to the model's own setting. |
+| `cfg_scale` | Classifier-free guidance scale. Defaults to the model's own, else `7.0`. |
+| `seed` | Random seed for reproducible output; a negative value picks a random seed. Defaults to the backend's fixed seed. |
+| `mask` | A PNG mask: white areas are edited and black areas are kept. Supply it as base64 (or a `data:image/png;base64,` URI) in metadata; the extension decodes it into the multipart `mask` file. |
+
+pi 1.7.0 codemode only forwards `size`/`aspectRatio`, so extensions and the
+SDK pass the metadata keys. Image input on a text-only model is routed to
+`/v1/images/edits` and the server decides whether to accept it. Request errors
+return an error result (`stopReason: "error"`) and never throw.
 
 ## Connecting to the server
 
@@ -152,17 +264,27 @@ lives at `~/.pi/agent/pi-provider-lemonade.json` (or the directory in
 
 ## How model discovery works
 
-The extension lists the server's models (`GET /v1/models`), asks each one for
-its capabilities (`POST /api/show`), and registers only chat models that
-support both `completion` and `tools` (embedding, image-generation, and
-transcription models are skipped). Results are sorted: pinned models first,
-then loaded ones, then other downloaded local models, then unloaded cloud
-models. Only models with `downloaded: true` are included — download models with
-the Lemonade app or CLI, not through pi.
+The extension lists the server's models (`GET /v1/models`), asks chat candidates
+for their capabilities (`POST /api/show`), and registers chat models that
+support both `completion` and `tools`. Chat results are sorted: pinned models
+first, then loaded ones, then other downloaded local models, then unloaded
+cloud models. Only models with `downloaded: true` are included — download
+models with the Lemonade app or CLI, not through pi.
 
-The extension covers Lemonade's OpenAI-compatible chat surface only.
-Downloading models, image generation, and other server features are done with
-the Lemonade app or CLI.
+Classifier models are discovered separately from their `/v1/models` labels
+(`classification` / `classifier`, plus `systemone` or `zero-shot`).
+Classifier discovery does not use `/api/show`; chat-capable models also get a
+classifier overlay so they can be used as cross-model classifiers.
+
+Image models are discovered from the raw `/v1/models` entries and their
+labels: `image` deployments become native image models, and Omni collections
+become chat-image models. Image discovery does not use `/api/show`, so it
+survives a chat capability probe failure. Upscaling, video, and 3D entries are
+not native image models.
+
+The extension covers Lemonade's OpenAI-compatible chat, classifier, and image
+surfaces. Downloading models and other server features (upscaling, variations,
+video, 3D, audio, embeddings) are done with the Lemonade app or CLI.
 
 ## Feedback and license
 
