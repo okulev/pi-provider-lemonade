@@ -2,7 +2,7 @@
  * Fork-owned copy of the pi-ai transcript helpers that `convertMessages`
  * (src/pi-ai-compat/convert-messages.ts) needs.
  *
- * Provenance: @earendil-works/pi-ai 1.7.0, `dist/utils/transcript.js`
+ * Provenance: @earendil-works/pi-ai 1.8.0 (synced 2026-12-05), `dist/utils/transcript.js`
  * (verbatim subset — only the functions in `convertMessages`' transitive
  * closure: resolveTranscript, resolveTranscriptTools and their callees;
  * createInitialSystemMessage/normalizeContext/getCurrentSystemPrompt/

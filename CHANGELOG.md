@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-05
+
+### Changed
+
+- **core:** pi 1.8.0 compatibility; dependency pins move to
+  `@earendil-works/pi-ai` `~1.8.0` and `@earendil-works/pi-coding-agent`
+  `~1.8.0`.
+- **chat completions streaming fork:** pi 1.8.0 alignment: signature-only
+  `reasoning_details` deltas are normalized, and indexed reasoning-detail
+  entries no longer merge across indexes.
+- **classifier models:** Chat-model classifiers use tokenizer-verified label
+  plans, cache label preparation/tokenization/model loads, and fall back to
+  content parsing when logprobs are unavailable; Omni collections are excluded
+  from classifier discovery.
+- **classifier models:** Chat-model label selection keeps the highest
+  probability across token variants.
+
+### Added
+
+- **model heuristics:** Builtin catalog synced to Lemonade v2026.50.5;
+  Qwen4-35B-A3B models use the `qwen` thinking format with
+  `off`/`low`/`high`/`xhigh` levels.
+- **model heuristics:** Hunyuan3D-2.1 is classified as a 3D builtin model.
+- **classifier models:** pi 1.8.0 alignment: classifier calls report returned
+  token usage to pi session statistics when the host supports usage entries
+  (older hosts remain unchanged).
+- **image models:** pi 1.8.0 alignment: image calls report returned token
+  usage to pi session statistics when the host supports usage entries (older
+  hosts remain unchanged).
+
 ## [1.5.0] - 2026-11-29
 
 ### Added (experimental)
@@ -664,6 +694,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Lemonade expects a `"system"` role rather than `"developer"`.
 - **HTTPS not supported** — the base URL always uses `http://`.
 
+[1.5.1]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.4...v1.5.0
 [1.4.4]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.3...v1.4.4
 [1.4.3]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.2...v1.4.3

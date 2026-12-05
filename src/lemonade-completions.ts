@@ -2,7 +2,7 @@
  * Lemonade Server completions — openai-completions fork with Lemonade error
  * shape recognition and mid-stream 429 retry support.
  *
- * Based on @earendil-works/pi-ai 1.7.0 openai-completions.ts. Differences:
+ * Based on @earendil-works/pi-ai 1.8.0 openai-completions.ts. Differences:
  * - Detects Lemonade mid-stream SSE error events (error.type, error.status_code,
  *   error.details.retryable) as described in .pi/lemonade-error-shapes.md
  * - Retries on SSE event error status_code 429 with exponential backoff
@@ -58,7 +58,7 @@ import {
 import {
 	appendOpenAIReasoningDetail,
 	encodeThinkingSignature,
-	isOpenAIReasoningDetail,
+	parseOpenAIReasoningDetail,
 	OPENAI_COMPLETIONS_REASONING_FIELDS,
 	type OpenAICompletionsReasoningField,
 	type OpenAIReasoningDetail,
@@ -1318,7 +1318,7 @@ export const stream: StreamFunction<
 	// streamed, so the terminal error message can explain why.
 	let retrySuppressed = false;
 	// Replay metadata of the current attempt: `reasoning_details` and
-	// `reasoning_opaque` (pi-ai 1.7). Serialized once when a thinking block is
+	// `reasoning_opaque` (pi-ai 1.8). Serialized once when a thinking block is
 	// finalized; the terminal catch finalizes any partial block too.
 	let streamedReasoningDetails: OpenAIReasoningDetail[] | undefined;
 	let streamedReasoningField: OpenAICompletionsReasoningField | undefined;
@@ -1653,8 +1653,9 @@ export const stream: StreamFunction<
 					reasoning_details?: unknown;
 				}).reasoning_details;
 				if (Array.isArray(reasoningDetails)) {
-					for (const detail of reasoningDetails) {
-						if (!isOpenAIReasoningDetail(detail)) continue;
+					for (const rawDetail of reasoningDetails) {
+						const detail = parseOpenAIReasoningDetail(rawDetail);
+						if (!detail) continue;
 						ensureThinkingBlock("");
 						streamedReasoningDetails ??= [];
 						appendOpenAIReasoningDetail(streamedReasoningDetails, detail);

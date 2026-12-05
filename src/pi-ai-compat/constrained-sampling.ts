@@ -3,7 +3,7 @@
  * `convertMessages`/`convertTools` (src/pi-ai-compat/convert-messages.ts)
  * need.
  *
- * Provenance: @earendil-works/pi-ai 1.7.0 (upstream change since 1.5.0: makeJsonSchemaNodeStrict rejects nodes without type/anyOf/enum — #12049),
+ * Provenance: @earendil-works/pi-ai 1.8.0 (synced 2026-12-05) (upstream change since 1.5.0: makeJsonSchemaNodeStrict rejects nodes without type/anyOf/enum — #12049),
  * `dist/api/constrained-sampling.js` (verbatim subset — makeStrictJsonSchema
  * and its private closure, getJsonSchemaToolParameters, getGrammarToolInput,
  * resolveJsonSchemaStrictSampling, resolveGrammarConstrainedSampling and

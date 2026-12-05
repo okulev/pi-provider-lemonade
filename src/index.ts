@@ -113,6 +113,7 @@ import type {
 	ProviderStreamOptions,
 	RefreshModelsContext,
 	SystemOneCompat,
+	Usage,
 } from "@earendil-works/pi-ai";
 import { isModelType } from "@earendil-works/pi-ai";
 // pi's own OpenAI-compatible streaming implementation. Under pi, this
@@ -881,6 +882,12 @@ function chatClassifierCandidate(
 	show?: LemonadeModel,
 ): boolean {
 	if (classifierModeFor(m)) return false;
+	// Omni collections return no usable text content/logprobs from the
+	// OpenAI-compatible chat endpoint, so they are not offered as classifiers.
+	const recipe = m.recipe ?? show?.recipe;
+	if (typeof recipe === "string" && recipe.startsWith("collection.omni")) {
+		return false;
+	}
 	return (
 		hasLabel(m, "chat") ||
 		show?.capabilities?.includes("completion") === true
@@ -1971,6 +1978,47 @@ const fixedLabelsOutputSchema = Type.Object({
 
 // ── extension factory ────────────────────────────────────────────────────────
 
+/** Result fields needed to report classifier/image usage to the session. */
+type UsageCarrier = {
+	provider: string;
+	model: string;
+	usage?: Usage;
+};
+
+/**
+ * `pi.appendUsage()` arrived in pi 1.8. Classifier/image calls made through
+ * extensions/SDKs are not assistant messages, so their returned usage would
+ * otherwise be missing from session totals and `/session`. Feature-detect the
+ * method and never let a host-side accounting failure break the model call
+ * (older pi releases have no `appendUsage`).
+ *
+ * Codemode calls pass `options.sessionId`; the codemode runner already
+ * attaches their model usage to the nested tool result, which the session
+ * counts. Skipping the append there avoids double-counting. On pi 1.7 and
+ * earlier the method is absent, so the fallback is the host's own tool-result
+ * accounting where available.
+ */
+function appendLemonadeUsage(
+	pi: ExtensionAPI,
+	kind: "lemonade-classifier" | "lemonade-image",
+	result: UsageCarrier,
+	options?: { sessionId?: string },
+): void {
+	if (!result.usage || options?.sessionId !== undefined) return;
+	const appendUsage = pi.appendUsage;
+	if (typeof appendUsage !== "function") return;
+	try {
+		appendUsage.call(pi, {
+			kind,
+			provider: result.provider,
+			model: result.model,
+			usage: result.usage,
+		});
+	} catch {
+		// Usage accounting is best-effort; never fail a classifier/image call.
+	}
+}
+
 export default async function (pi: ExtensionAPI) {
 	const fileConfig = await readExtensionConfig();
 	const config = readConfig(undefined, fileConfig);
@@ -2291,10 +2339,16 @@ export default async function (pi: ExtensionAPI) {
 		},
 		getModels: () => currentModels,
 		getAllModels: () => [...currentModels, ...currentImages, ...currentClassifiers],
-		generateImages: (model, context, options) =>
-			generateLemonadeImages(model, context, options),
-		classify: (model, context, options) =>
-			classifyLemonadeClassifier(model, context, options),
+		generateImages: async (model, context, options) => {
+			const result = await generateLemonadeImages(model, context, options);
+			appendLemonadeUsage(pi, "lemonade-image", result, options);
+			return result;
+		},
+		classify: async (model, context, options) => {
+			const result = await classifyLemonadeClassifier(model, context, options);
+			appendLemonadeUsage(pi, "lemonade-classifier", result, options);
+			return result;
+		},
 		/** Live re-discovery: pi calls this during model refresh and /reload,
 		 *  so new downloads appear without a process restart. On a discovery
 		 *  failure the last-known-good catalog is retained (the restore phase

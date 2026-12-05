@@ -55,10 +55,10 @@ export interface BuiltinModelsCompatHints {
  * Builtin-model compat hints for a model id.
  *
  * Every rule is verified against the fetched template/card contract of at
- * least one member of its family (2026-11-28 sync: lemonade 8b48e29f; the
- * same sync covers the full Loom verdicts):
+ * least one member of its family (2026-12-05 sync: lemonade v2026.50.5;
+ * previously 2026-11-28 at 8b48e29f, which covered the full Loom verdicts):
  *
- * - `qwen` — Qwen3.8 (+ Flash-Next), K2-Horizon, Spark-X2.6 and
+ * - `qwen` — Qwen4, Qwen3.8 (+ Flash-Next), K2-Horizon, Spark-X2.6 and
  *   Inkling-Loom: their templates/cards read the `enable_thinking` kwarg
  *   **and** a strict `reasoning_effort` enum (`xhigh`/`medium`/`low`,
  *   `high`→`xhigh`). Thinking defaults ON, so the `qwen` format is safe
@@ -68,6 +68,9 @@ export interface BuiltinModelsCompatHints {
  *   natively (the same wire path gpt-oss uses). Inkling-Loom has no jinja
  *   template: its card is a toggle + graded-effort card, and the server's
  *   disable path supplies the `enable_thinking: false` kwarg Loom reads.
+ *   Qwen4's model card documents `reasoning_effort`
+ *   `xhigh`/`high`/`low`/`off` and `enable_thinking: false` ≡ off; its
+ *   Loom card is a toggle + `low`/`high`/`xhigh` card.
  * - `deepseek` — DeepSeek-R1-Distill: static `\n` always-on; the
  *   payload is inert but consistent.
  * - `qwen-chat-template` — templates that read the `enable_thinking`
@@ -119,7 +122,7 @@ export function builtinModelsCompatHints(
 		if (/inkling/.test(n)) return { thinkingFormat: "qwen" };
 	}
 	if (/deepseek-r1/.test(n)) return { thinkingFormat: "deepseek" };
-	if (/qwen3\.8/.test(n)) return { thinkingFormat: "qwen" };
+	if (/qwen4|qwen3\.8/.test(n)) return { thinkingFormat: "qwen" };
 	if (/k2-horizon/.test(n)) return { thinkingFormat: "qwen" };
 	if (/spark-x2\.6/.test(n)) return { thinkingFormat: "qwen" };
 	if (/deepseek-v4\.1/.test(n)) {
@@ -163,7 +166,13 @@ export function builtinModelsCompatHints(
  *   `xhigh`, anything else raises a template exception): the accepted
  *   range is exposed as-is — `low`/`medium`/`xhigh`; `minimal` is hidden
  *   (it would be a duplicate of `low`) and `high` is hidden (a duplicate
- *   of `xhigh`). * - gpt-oss — `reasoning_effort` is a free-form string the template
+ *   of `xhigh`).
+ * - Qwen4 — documented `reasoning_effort` enum `xhigh`/`high`/`low`/`off`
+ *   (default `high`): expose `off`/`low`/`high`/`xhigh`; hide `minimal`
+ *   and `medium` (unsupported). The Loom card reads the same graded levels
+ *   through `chat_template_kwargs.enable_thinking` (off) and
+ *   `reasoning_effort` (on).
+ * - gpt-oss — `reasoning_effort` is a free-form string the template
  *   renders verbatim (trained on the OpenAI-style levels): the full
  *   `none`/`minimal`/`low`/`medium`/`high` range, `xhigh` hidden.
  * - Muse-Glimmer — `reasoning_strength` is a free-form string (default
@@ -237,6 +246,16 @@ export function builtinModelsThinkingLevelMap(
 			high: "high",
 			xhigh: null,
 			max: null,
+		};
+	}
+	if (/qwen4/.test(n)) {
+		return {
+			off: "none",
+			minimal: null,
+			low: "low",
+			medium: null,
+			high: "high",
+			xhigh: "xhigh",
 		};
 	}
 	if (/qwen3\.8/.test(n)) {
@@ -333,8 +352,10 @@ export function builtinModelsThinkingLevelMap(
  * - HyperCLOVAX / Gemma-3 / Qwen2.5 / Llama-3.2 / Qwen3 Instruct-2507 /
  *   Coder / VL Loom cards — no thinking structure (2026-11-28 sync)
  *
- * The 2026-11-28 sync adds flint, inkling, laguna, mellum, nanbeige, sage,
- * spark-x2.5/x2.6, glm-5.3 and k2-horizon; MiniCPM is extended to V-4.7.
+ * The 2026-12-05 sync adds Qwen4 (GGUF/Gufo/Loom), recovering the GGUF
+ * variant even though the catalog omits its `reasoning` label. The
+ * 2026-11-28 sync added flint, inkling, laguna, mellum, nanbeige, sage,
+ * spark-x2.5/x2.6, glm-5.3 and k2-horizon; MiniCPM was extended to V-4.7.
  * Loom always-on cards (Flint, LFM2.5-24B-A2B, Muse-Glimmer) remain
  * included and get recipe-aware medium-only maps. The `recipe` argument is
  * accepted for API symmetry; the regexes are recipe-independent (Loom ids
@@ -351,8 +372,8 @@ export function builtinModelsThinkingLevelMap(
  * chat+tools template with no thinking structure, so they are excluded
  * (a false positive would show a selector on a model that never thinks).
  *
- * All included families are verified in the fetched template of at least
- * one member (2026-11-28 sync: lemonade 8b48e29f). The catalog labels
+ * All included families are verified in the fetched template/card of at
+ * least one member (2026-12-05 sync: lemonade v2026.50.5). The catalog labels
  * only some of these as `reasoning` (mostly the GGUF variants of
  * families whose vLLM variants are labelled), so this recovers the rest.
  */
@@ -364,6 +385,7 @@ export function isBuiltinModelsThinkingFamily(
 	return (
 		/qwen3-(?!coder|next|vl|.*instruct-2507)/.test(n) ||
 		/qwen3\.[5-9]/.test(n) ||
+		/qwen4/.test(n) ||
 		/deepseek-v4/.test(n) ||
 		/minicpm(4\.1|5|[-_ ]?v-4\.[5-7]|-o-4\.5)/.test(n) ||
 		/glm-4\.[57]|glm-5\.3/.test(n) ||
@@ -460,7 +482,7 @@ export function builtinImageModelHints(
 	if (/^wan2|ltx-2/.test(n) && !liveLabels.includes("image")) {
 		return { kind: "video", source: "builtin" };
 	}
-	if (/trellis/.test(n)) {
+	if (/trellis|hunyuan3d/.test(n)) {
 		return { kind: "3d", source: "builtin" };
 	}
 	// API image models. Specific families first: the generic qwen-image rule

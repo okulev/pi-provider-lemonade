@@ -2,7 +2,7 @@
  * Fork-owned copy of pi-ai's `convertMessages`/`convertTools` from
  * `api/openai-completions.ts`.
  *
- * Provenance: @earendil-works/pi-ai 1.7.0,
+ * Provenance: @earendil-works/pi-ai 1.8.0 (synced 2026-12-05),
  * `dist/api/openai-completions.js` (verbatim: convertMessages, convertTools
  * and their file-local helpers — the is*ContentBlock guards and
  * resolveReasoningReplay — plus the
@@ -11,7 +11,7 @@
  * ./hash.ts, ./sanitize-unicode.ts, ./transcript.ts,
  * ./transform-messages.ts, ./constrained-sampling.ts, and
  * ./openai-completions-reasoning.ts (the reasoning-detail decoders and
- * thinking-signature encoding, pi-ai 1.7); `getSystemMessageText`
+ * thinking-signature encoding, pi-ai 1.8); `getSystemMessageText`
  * and `renderSystemMessageUpdate` are re-imported from the pi-ai root entry
  * (root-exported). Owning this file lets pi-ai live in `peerDependencies`
  * (avoids the host-provided-packages warning). Synced whenever the

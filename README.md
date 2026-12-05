@@ -7,7 +7,7 @@ model there, and it shows up in pi's `/model` list. No `models.json` editing.
 
 ## What you need
 
-- [pi](https://pi.dev) installed (verified with pi 1.7.0; on a newer pi
+- [pi](https://pi.dev) installed (verified with pi 1.8.0; on a newer pi
   release, streaming should still work — and if it misbehaves, see
   [Troubleshooting](#troubleshooting) for a one-line switch).
 - [Lemonade Server](https://lemonade-server.ai) installed and running, with at
@@ -73,6 +73,10 @@ Supported Lemonade classifier forms:
 | `fixed` | BERT-style encoder classifiers | `lemonade-classify-fixed` | model-defined labels; choice-only unless the labels support score/bool |
 | `chat` | any chat model | `lemonade-classify-chat` | one chat completion per question; flexible but slower and costlier |
 
+Classifier calls report returned token usage to pi's session accounting when
+the host supports usage entries (pi 1.8+); older pi releases continue to work
+unchanged. Codemode calls report usage once through their tool result.
+
 Codemode example:
 
 ```js
@@ -130,6 +134,10 @@ Image generation and editing work through two surfaces:
 | `image` deployment (e.g. SD-Turbo, Flux-2-Klein) | `lemonade-image` | `/v1/images/generations`, `/v1/images/edits` | text-to-image; models labelled `edit` also accept input images |
 | Omni collection (`collection.omni`) | `lemonade-image-chat` | `/v1/chat/completions` | text and images in, text and generated images out |
 
+Image calls report returned token usage to pi's session accounting when the
+host supports usage entries (pi 1.8+); older pi releases continue to work
+unchanged. Codemode calls report usage once through their tool result.
+
 Codemode example:
 
 ```js
@@ -160,7 +168,7 @@ options ride in `metadata`:
 | `seed` | Random seed for reproducible output; a negative value picks a random seed. Defaults to the backend's fixed seed. |
 | `mask` | A PNG mask: white areas are edited and black areas are kept. Supply it as base64 (or a `data:image/png;base64,` URI) in metadata; the extension decodes it into the multipart `mask` file. |
 
-pi 1.7.0 codemode only forwards `size`/`aspectRatio`, so extensions and the
+pi 1.8.0 codemode only forwards `size`/`aspectRatio`, so extensions and the
 SDK pass the metadata keys. Image input on a text-only model is routed to
 `/v1/images/edits` and the server decides whether to accept it. Request errors
 return an error result (`stopReason: "error"`) and never throw.
