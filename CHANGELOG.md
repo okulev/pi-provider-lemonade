@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-12
+
+### Changed
+
+- **core:** pi 1.10.0 compatibility; dependency pins move to
+  `@earendil-works/pi-ai` `~1.10.0` and `@earendil-works/pi-coding-agent`
+  `~1.10.0`.
+
+### Added
+
+- **model heuristics:** Swift-1.5 (a Qwen3.8-Flash-Next re-quantization
+  whose id carries no "qwen") uses the `qwen` thinking format with the
+  Qwen3.8 level map.
+- **model heuristics:** Fibo-2.0-Edit-Turbo-INT8 and Ideogram-4.6 are
+  natively supported image models, both verified as image editors.
+
 ## [1.5.1] - 2026-12-05
 
 ### Changed
@@ -694,6 +710,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Lemonade expects a `"system"` role rather than `"developer"`.
 - **HTTPS not supported** — the base URL always uses `http://`.
 
+[1.5.2]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.4...v1.5.0
 [1.4.4]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.3...v1.4.4

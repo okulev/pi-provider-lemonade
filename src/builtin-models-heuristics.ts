@@ -58,17 +58,20 @@ export interface BuiltinModelsCompatHints {
  * least one member of its family (2026-12-05 sync: lemonade v2026.50.5;
  * previously 2026-11-28 at 8b48e29f, which covered the full Loom verdicts):
  *
- * - `qwen` — Qwen4, Qwen3.8 (+ Flash-Next), K2-Horizon, Spark-X2.6 and
- *   Inkling-Loom: their templates/cards read the `enable_thinking` kwarg
- *   **and** a strict `reasoning_effort` enum (`xhigh`/`medium`/`low`,
- *   `high`→`xhigh`). Thinking defaults ON, so the `qwen` format is safe
- *   here despite the server stripping a top-level `enable_thinking: true`
- *   (the template falls back to ON); OFF is handled by the server's
- *   disable path, and the mapped `reasoning_effort` reaches llama.cpp
- *   natively (the same wire path gpt-oss uses). Inkling-Loom has no jinja
- *   template: its card is a toggle + graded-effort card, and the server's
- *   disable path supplies the `enable_thinking: false` kwarg Loom reads.
- *   Qwen4's model card documents `reasoning_effort`
+ * - `qwen` — Qwen4, Qwen3.8 (+ Flash-Next), Swift-1.5, K2-Horizon,
+ *   Spark-X2.6 and Inkling-Loom: their templates/cards read the
+ *   `enable_thinking` kwarg **and** a strict `reasoning_effort` enum
+ *   (`xhigh`/`medium`/`low`, `high`→`xhigh`). Thinking defaults ON, so the
+ *   `qwen` format is safe here despite the server stripping a top-level
+ *   `enable_thinking: true` (the template falls back to ON); OFF is handled
+ *   by the server's disable path, and the mapped `reasoning_effort` reaches
+ *   llama.cpp natively (the same wire path gpt-oss uses). Swift-1.5 (the
+ *   Strata backend's GSQ-RCO re-quantization of Qwen3.8-Flash-Next) carries
+ *   the identical template (strict `xhigh`/`medium`/`low` enum, no `high`
+ *   alias) and the Strata engine maps pi's effort words onto it. Inkling-Loom
+ *   has no jinja template: its card is a toggle + graded-effort card, and the
+ *   server's disable path supplies the `enable_thinking: false` kwarg Loom
+ *   reads. Qwen4's model card documents `reasoning_effort`
  *   `xhigh`/`high`/`low`/`off` and `enable_thinking: false` ≡ off; its
  *   Loom card is a toggle + `low`/`high`/`xhigh` card.
  * - `deepseek` — DeepSeek-R1-Distill: static `\n` always-on; the
@@ -123,6 +126,10 @@ export function builtinModelsCompatHints(
 	}
 	if (/deepseek-r1/.test(n)) return { thinkingFormat: "deepseek" };
 	if (/qwen4|qwen3\.8/.test(n)) return { thinkingFormat: "qwen" };
+	// Swift-1.5 is the GSQ-RCO re-quantization of Qwen3.8-Flash-Next: the
+	// same template (enable_thinking kwarg + strict xhigh/medium/low enum),
+	// but the id carries no "qwen" — an explicit rule is required.
+	if (/^swift-1\.5/.test(n)) return { thinkingFormat: "qwen" };
 	if (/k2-horizon/.test(n)) return { thinkingFormat: "qwen" };
 	if (/spark-x2\.6/.test(n)) return { thinkingFormat: "qwen" };
 	if (/deepseek-v4\.1/.test(n)) {
@@ -166,7 +173,9 @@ export function builtinModelsCompatHints(
  *   `xhigh`, anything else raises a template exception): the accepted
  *   range is exposed as-is — `low`/`medium`/`xhigh`; `minimal` is hidden
  *   (it would be a duplicate of `low`) and `high` is hidden (a duplicate
- *   of `xhigh`).
+ *   of `xhigh`). Swift-1.5 shares this template (fetched
+ *   `ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF` GGUF KV): the same
+ *   enum with no `high` alias, so it gets the same map.
  * - Qwen4 — documented `reasoning_effort` enum `xhigh`/`high`/`low`/`off`
  *   (default `high`): expose `off`/`low`/`high`/`xhigh`; hide `minimal`
  *   and `medium` (unsupported). The Loom card reads the same graded levels
@@ -209,6 +218,9 @@ export function builtinModelsThinkingLevelMap(
 		high: null,
 		xhigh: null,
 	};
+	// Swift-1.5 shares the Qwen3.8-Flash-Next template (strict
+	// xhigh/medium/low enum) — the Qwen3.8 map below applies unchanged.
+	const isQwen38Like = /qwen3\.8/.test(n) || /^swift-1\.5/.test(n);
 	// Loom cards whose own `llm_config.json` says `thinking: "always"`:
 	// there is no off-switch (their READMEs list reasoning effort as
 	// "not applicable"). A medium-only map makes the selector a read-only
@@ -258,7 +270,7 @@ export function builtinModelsThinkingLevelMap(
 			xhigh: "xhigh",
 		};
 	}
-	if (/qwen3\.8/.test(n)) {
+	if (isQwen38Like) {
 		return {
 			off: "none",
 			minimal: null,
@@ -356,6 +368,9 @@ export function builtinModelsThinkingLevelMap(
  * variant even though the catalog omits its `reasoning` label. The
  * 2026-11-28 sync added flint, inkling, laguna, mellum, nanbeige, sage,
  * spark-x2.5/x2.6, glm-5.3 and k2-horizon; MiniCPM was extended to V-4.7.
+ * The 2026-12-12 sync adds Swift-1.5 (the GSQ-RCO re-quantization of
+ * Qwen3.8-Flash-Next; identical template, verified in the fetched GGUF KV
+ * and the `base/` chat template).
  * Loom always-on cards (Flint, LFM2.5-24B-A2B, Muse-Glimmer) remain
  * included and get recipe-aware medium-only maps. The `recipe` argument is
  * accepted for API symmetry; the regexes are recipe-independent (Loom ids
@@ -386,6 +401,7 @@ export function isBuiltinModelsThinkingFamily(
 		/qwen3-(?!coder|next|vl|.*instruct-2507)/.test(n) ||
 		/qwen3\.[5-9]/.test(n) ||
 		/qwen4/.test(n) ||
+		/^swift-1\.5/.test(n) ||
 		/deepseek-v4/.test(n) ||
 		/minicpm(4\.1|5|[-_ ]?v-4\.[5-7]|-o-4\.5)/.test(n) ||
 		/glm-4\.[57]|glm-5\.3/.test(n) ||
@@ -447,6 +463,8 @@ export interface BuiltinImageModelHints {
  *   `edit` label.
  * - `h3-image-*` — genuine image editor (verified; multi-reference/`n=2`/
  *   mask/empty-prompt pass).
+ * - `fibo-2-*`, `ideogram-*` — genuine image editors (Phase 0 verified
+ *   true-edit on Fibo-2.0-Edit-Turbo-INT8 and Ideogram-4.6, 2026-12-12 sync).
  * - `qwen-image-2512-*` and the older `qwen-image-gguf` — generation-only in
  *   practice: `/v1/images/edits` accepts the request but returns near-copies
  *   for synthetic shapes (natural-image edits are unreliable); `input` stays
@@ -494,6 +512,12 @@ export function builtinImageModelHints(
 		return { kind: "api-image", edit: true, source: "builtin" };
 	}
 	if (/h3-image/.test(n)) {
+		return { kind: "api-image", edit: true, source: "builtin" };
+	}
+	if (/fibo-2/.test(n)) {
+		return { kind: "api-image", edit: true, source: "builtin" };
+	}
+	if (/ideogram/.test(n)) {
 		return { kind: "api-image", edit: true, source: "builtin" };
 	}
 	if (/krea-2|moss-image/.test(n)) {

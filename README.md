@@ -7,7 +7,7 @@ model there, and it shows up in pi's `/model` list. No `models.json` editing.
 
 ## What you need
 
-- [pi](https://pi.dev) installed (verified with pi 1.8.0; on a newer pi
+- [pi](https://pi.dev) installed (verified with pi 1.10.0; on a newer pi
   release, streaming should still work — and if it misbehaves, see
   [Troubleshooting](#troubleshooting) for a one-line switch).
 - [Lemonade Server](https://lemonade-server.ai) installed and running, with at
@@ -168,7 +168,7 @@ options ride in `metadata`:
 | `seed` | Random seed for reproducible output; a negative value picks a random seed. Defaults to the backend's fixed seed. |
 | `mask` | A PNG mask: white areas are edited and black areas are kept. Supply it as base64 (or a `data:image/png;base64,` URI) in metadata; the extension decodes it into the multipart `mask` file. |
 
-pi 1.8.0 codemode only forwards `size`/`aspectRatio`, so extensions and the
+pi codemode (1.8.0+) only forwards `size`/`aspectRatio`, so extensions and the
 SDK pass the metadata keys. Image input on a text-only model is routed to
 `/v1/images/edits` and the server decides whether to accept it. Request errors
 return an error result (`stopReason: "error"`) and never throw.
