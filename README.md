@@ -7,7 +7,7 @@ model there, and it shows up in pi's `/model` list. No `models.json` editing.
 
 ## What you need
 
-- [pi](https://pi.dev) installed (verified with pi 1.10.0; on a newer pi
+- [pi](https://pi.dev) installed (verified with pi 1.11.0; on a newer pi
   release, streaming should still work — and if it misbehaves, see
   [Troubleshooting](#troubleshooting) for a one-line switch).
 - [Lemonade Server](https://lemonade-server.ai) installed and running, with at
@@ -101,7 +101,9 @@ learn the model's label names. `lemonade_classifier_catalog` is available for
 extended descriptor information; the model list already carries the
 `lemonadeClassifier` descriptor. Both classifier tools have codemode exposure,
 so they are callable from scripts and extensions but are not declared in the
-model's tool list (no user-session tool pollution).
+model's tool list (no user-session tool pollution). pi 1.11+ also accepts
+classifier declarations and `classifierModelOverrides` in `models.json`;
+automatic discovery still requires no manual catalog editing.
 
 Classifier discovery is label-driven; classifier models are not queried through
 `/api/show`. To try classifier support, download
@@ -152,6 +154,8 @@ for (const block of result.output) if (block.type === "image") image(block);
 Extensions use `ctx.modelRegistry.generateImages()`. The model list is ordered
 with chat-capable Omni collections first, then edit-capable models, then
 generation-only models; pinned and loaded models come first inside each group.
+pi 1.11+ also accepts image declarations and `imageModelOverrides` in
+`models.json`; automatic discovery still requires no manual catalog editing.
 
 The generic `size` and `aspectRatio` options are mapped to Lemonade's
 `WIDTHxHEIGHT`. When `size` is omitted, text-to-image requests use the model's

@@ -2,7 +2,7 @@
  * Fork-owned copy of pi-ai's reasoning-replay helpers for
  * `api/openai-completions.ts`.
  *
- * Provenance: @earendil-works/pi-ai 1.8.0 (synced 2026-12-05),
+ * Provenance: @earendil-works/pi-ai 1.11.0 (synced 2026-12-23; verified byte-identical to 1.10.0),
  * `dist/api/openai-completions-reasoning.js` (verbatim; `isOpenAIReasoningDetail`
  * is copy-exported for parity because upstream made it private in 1.8). pi-ai does not
  * re-export this module from its root entry; owning it lets pi-ai live in

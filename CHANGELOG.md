@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.3] - 2026-12-23
+
+### Added
+
+- **core:** pi 1.11.0 alignment: the provider declares its chat, image and classifier APIs so routing remains valid before the first model and after an empty refresh.
+- **classifier models:** pi 1.11.0 alignment: `models.json` accepts classifier declarations and `classifierModelOverrides`; automatic discovery is unchanged.
+- **image models:** pi 1.11.0 alignment: `models.json` accepts image declarations and `imageModelOverrides`; automatic discovery is unchanged.
+- **model heuristics:** Mistral-5-Nano-95B-A7B GGUF, Gufo and Loom use native `reasoning_effort` `low`/`high`/`max`; llama.cpp supports `off`, while Gufo and Loom hide it because disabled renders `low` and may still think.
+- **model heuristics:** Muse-Glimmer-1.5-30B-GGUF uses native `reasoning_effort` `low`/`medium`/`high`/`xhigh` instead of Muse 1.0's `reasoning_strength`.
+- **model heuristics:** Qwen4-35B-A3B-W4A16-SGLang sends `enable_thinking` and `reasoning_effort` through chat-template kwargs, omitting effort when thinking is off.
+- **model heuristics:** Wan2.2-TI2V-5B-GGUF and H3-Video-Ref2V-Turbo-INT8 are classified as video models, not native image models.
+
+### Changed
+
+- **core:** pi 1.11.0 compatibility; dependency pins move to `@earendil-works/pi-ai` `~1.11.0` and `@earendil-works/pi-coding-agent` `~1.11.0`.
+- **core:** Transitive `ws` (`^8.23.0`) and `semver` (`^7.8.6`) overrides use minimum secure compatible ranges; `npm audit` reports zero vulnerabilities.
+- **chat completions streaming fork:** pi-ai 1.11.0 alignment: frozen-copy provenance is refreshed; streaming logic is unchanged.
+- **model heuristics:** Swift-1.5-IQ3_S-Strata advertises vision input when the server reports the vision capability.
+- **other:** Development dependencies refresh within existing ranges: `@types/node` 24.13.3 → 24.19.5, `tsx` 4.23.11 → 4.23.16 and `undici-types` 7.18.2 → 7.24.6.
+
+### Known issues
+
+- **core:** Qwen4-35B-A3B-W4A16-SGLang and Qwen3.5-0.8B-SGLang await Lemonade `tool-calling` labels; discovery continues to honor `/api/show` rather than overriding it.
+
 ## [1.5.2] - 2026-12-12
 
 ### Changed
@@ -710,6 +734,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   because Lemonade expects a `"system"` role rather than `"developer"`.
 - **HTTPS not supported** — the base URL always uses `http://`.
 
+[1.5.3]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.2...v1.5.3
 [1.5.2]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.1...v1.5.2
 [1.5.1]: https://github.com/okulev/pi-provider-lemonade/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/okulev/pi-provider-lemonade/compare/v1.4.4...v1.5.0

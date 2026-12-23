@@ -38,15 +38,17 @@ export interface BuiltinModelsCompatHints {
 	 * `compat.thinkingFormat` for the id's family. `undefined` means the
 	 * default `openai` format applies — correct for gpt-oss (its templates
 	 * read `reasoning_effort`, which llama.cpp handles natively) and inert
-	 * for the always-on families (Bonsai, Jan, Muse-Glimmer,
+	 * for the always-on families (Bonsai, Jan, Muse-Glimmer 1.0,
 	 * Phi-4-mini-reasoning), whose templates emit static `\n` tags
 	 * or take a system-prompt directive no pi format covers.
 	 */
 	thinkingFormat?: OpenAICompletionsCompat["thinkingFormat"];
 	/**
 	 * `compat.chatTemplateKwargs` for families whose templates read a
-	 * non-standard kwarg: LFM2.5 (boolean `thinking`), Muse-Glimmer
+	 * non-standard kwarg: LFM2.5 (boolean `thinking`), Muse-Glimmer 1.0
 	 * (`reasoning_strength`), and DeepSeek-V4.1 (`enable_thinking`).
+	 * Muse-Glimmer 1.5 and Mistral 5 Nano instead use native
+	 * `reasoning_effort`, so they need no kwargs.
 	 */
 	chatTemplateKwargs?: Record<string, ChatTemplateKwargValue>;
 }
@@ -74,6 +76,12 @@ export interface BuiltinModelsCompatHints {
  *   reads. Qwen4's model card documents `reasoning_effort`
  *   `xhigh`/`high`/`low`/`off` and `enable_thinking: false` ≡ off; its
  *   Loom card is a toggle + `low`/`high`/`xhigh` card.
+ * - `openai` — Mistral 5 Nano reads native `reasoning_effort` as a strict
+ *   `low`/`high`/`max` enum (default `high`); Muse-Glimmer 1.5 reads
+ *   `low`/`medium`/`high`/`xhigh` (default `xhigh`). llama.cpp accepts
+ *   `none` as a hard disable independently of those template enums. The
+ *   Mistral's Gufo and Loom cards cannot disable thinking (off renders low
+ *   and may still think), so their maps hide off instead.
  * - `deepseek` — DeepSeek-R1-Distill: static `\n` always-on; the
  *   payload is inert but consistent.
  * - `qwen-chat-template` — templates that read the `enable_thinking`
@@ -90,7 +98,7 @@ export interface BuiltinModelsCompatHints {
  *   `qwen` format cannot turn thinking on.
  * - `chat-template` + kwargs — LFM2.5 reads a boolean `thinking` kwarg;
  *   (Loom 24B-A2B is always-on and recipe-overridden to `openai`);
- *   Muse-Glimmer reads a free-form `reasoning_strength` string (rendered
+ *   Muse-Glimmer 1.0 reads a free-form `reasoning_strength` string (rendered
  *   into the system prompt as `Reasoning strength: <value>.`), and
  *   DeepSeek-V4.1 reads `enable_thinking` as an alias for its
  *   `thinking_mode` ("chat"/"thinking") — resolved from the selected
@@ -111,6 +119,20 @@ export function builtinModelsCompatHints(
 	recipe?: string,
 ): BuiltinModelsCompatHints | undefined {
 	const n = id.toLowerCase();
+	// SGLang's Qwen4 guide documents chat_template_kwargs.reasoning_effort;
+	// SGLang serving_chat.py @ ee2f7f12 confirms explicit kwargs win
+	// and validates that enable_thinking agrees with the effort. Keep effort
+	// in the kwargs and omit it on disable; Lemonade then applies
+	// enable_thinking=false + separate_reasoning=false.
+	if (recipe?.toLowerCase() === "sglang" && /qwen4/.test(n)) {
+		return {
+			thinkingFormat: "chat-template",
+			chatTemplateKwargs: {
+				enable_thinking: { $var: "thinking.enabled" },
+				reasoning_effort: { $var: "thinking.effort", omitWhenOff: true },
+			},
+		};
+	}
 	// Loom bundles carry their own template contract (`llm_config.json`):
 	// toggle cards read `chat_template_kwargs.enable_thinking`; effort cards
 	// read `reasoning_effort` (the bundled config carries per-level
@@ -152,6 +174,9 @@ export function builtinModelsCompatHints(
 			chatTemplateKwargs: { thinking: { $var: "thinking.enabled" } },
 		};
 	}
+	// Muse 1.5 replaced the 1.0 `reasoning_strength` kwarg with the native
+	// `reasoning_effort` enum. Keep this ahead of the generic 1.0 rule.
+	if (/^muse-glimmer-1\.5/.test(n)) return { thinkingFormat: "openai" };
 	if (/muse-glimmer/.test(n)) {
 		return {
 			thinkingFormat: "chat-template",
@@ -181,6 +206,13 @@ export function builtinModelsCompatHints(
  *   and `medium` (unsupported). The Loom card reads the same graded levels
  *   through `chat_template_kwargs.enable_thinking` (off) and
  *   `reasoning_effort` (on).
+ * - Mistral 5 Nano — strict native `low`/`high`/`max` enum (default `high`):
+ *   expose those levels and hide `minimal`/`medium`/`xhigh`. llama.cpp uses
+ *   its `none` hard disable; Gufo and Loom hide off because disabled renders
+ *   low and the model may still think.
+ * - Muse-Glimmer 1.5 — strict native `low`/`medium`/`high`/`xhigh` enum
+ *   (default `xhigh`), with `none` as llama.cpp's hard disable; hide
+ *   `minimal` and `max`. Muse 1.0 keeps its older free-form map below.
  * - gpt-oss — `reasoning_effort` is a free-form string the template
  *   renders verbatim (trained on the OpenAI-style levels): the full
  *   `none`/`minimal`/`low`/`medium`/`high` range, `xhigh` hidden.
@@ -218,6 +250,20 @@ export function builtinModelsThinkingLevelMap(
 		high: null,
 		xhigh: null,
 	};
+	if (/^mistral-5-nano-/.test(n)) {
+		return {
+			off:
+				recipe?.toLowerCase() === "gufo" || recipe?.toLowerCase() === "loom"
+					? null
+					: "none",
+			minimal: null,
+			low: "low",
+			medium: null,
+			high: "high",
+			xhigh: null,
+			max: "max",
+		};
+	}
 	// Swift-1.5 shares the Qwen3.8-Flash-Next template (strict
 	// xhigh/medium/low enum) — the Qwen3.8 map below applies unchanged.
 	const isQwen38Like = /qwen3\.8/.test(n) || /^swift-1\.5/.test(n);
@@ -237,6 +283,17 @@ export function builtinModelsThinkingLevelMap(
 				xhigh: null,
 			};
 		}
+	}
+	if (/^muse-glimmer-1\.5/.test(n)) {
+		return {
+			off: "none",
+			minimal: null,
+			low: "low",
+			medium: "medium",
+			high: "high",
+			xhigh: "xhigh",
+			max: null,
+		};
 	}
 	if (/inkling/.test(n)) {
 		return {
@@ -336,8 +393,8 @@ export function builtinModelsThinkingLevelMap(
 
 /**
  * Whether the id belongs to a family of builtin models with a
- * **verified working thinking toggle** (a template kwarg the
- * server/backend can set).
+ * **verified thinking control** (a working toggle or a truthful graded-effort
+ * selector).
  *
  * Stricter than the format rules above, because it drives `reasoning`
  * detection in `toModel`: a false positive would show a thinking
@@ -376,7 +433,12 @@ export function builtinModelsThinkingLevelMap(
  * accepted for API symmetry; the regexes are recipe-independent (Loom ids
  * carry the family name).
  *
- * Jan is the one static-always-on family that IS included — but only the
+ * Mistral 5 Nano and Muse Glimmer 1.5 are also included: their native
+ * `reasoning_effort` enums provide a truthful graded selector. Off is hidden
+ * for Mistral's Gufo and Loom cards (disabled renders low and may still
+ * think); llama.cpp's native `none` hard disable covers the GGUF path.
+ *
+ * Jan is included without a graded effort enum — but only the
  * `v1` and `nano` lineages (`/^jan-(v1|nano)/`), which genuinely reason
  * (the server streams `reasoning_content`) with no off-switch (verified
  * inert for `reasoning_effort:"none"`, `enable_thinking:false`, and
@@ -388,7 +450,7 @@ export function builtinModelsThinkingLevelMap(
  * (a false positive would show a selector on a model that never thinks).
  *
  * All included families are verified in the fetched template/card of at
- * least one member (2026-12-05 sync: lemonade v2026.50.5). The catalog labels
+ * least one member (latest: 2026-12-23 sync, Lemonade main 734ab44e). The catalog labels
  * only some of these as `reasoning` (mostly the GGUF variants of
  * families whose vLLM variants are labelled), so this recovers the rest.
  */
@@ -401,6 +463,8 @@ export function isBuiltinModelsThinkingFamily(
 		/qwen3-(?!coder|next|vl|.*instruct-2507)/.test(n) ||
 		/qwen3\.[5-9]/.test(n) ||
 		/qwen4/.test(n) ||
+		/^mistral-5-nano-/.test(n) ||
+		/^muse-glimmer-1\.5/.test(n) ||
 		/^swift-1\.5/.test(n) ||
 		/deepseek-v4/.test(n) ||
 		/minicpm(4\.1|5|[-_ ]?v-4\.[5-7]|-o-4\.5)/.test(n) ||
@@ -497,7 +561,7 @@ export function builtinImageModelHints(
 	// Video/3D families — separate modalities. A model carrying both `image`
 	// and `video` labels serves image (Lemonade routes on `image` when both
 	// are present), so the builtin video rule yields to the image label.
-	if (/^wan2|ltx-2/.test(n) && !liveLabels.includes("image")) {
+	if (/^wan2|ltx-2|h3-video/.test(n) && !liveLabels.includes("image")) {
 		return { kind: "video", source: "builtin" };
 	}
 	if (/trellis|hunyuan3d/.test(n)) {

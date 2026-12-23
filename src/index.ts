@@ -2097,6 +2097,17 @@ export default async function (pi: ExtensionAPI) {
 		// server is picked, and pi uses it for the login dialog title.
 		name: "Lemonade",
 		baseUrl: config.baseUrl + "/v1",
+		// pi 1.11 routes by these declarations even before the first model is
+		// listed and after a refresh empties a catalog. They describe the
+		// implementations below; display order is not a default-model recommendation.
+		chatApis: ["openai-completions"],
+		imageApis: [CHAT_IMAGE_API, API_IMAGE_API],
+		classifierApis: [
+			SYSTEM_ONE_CLASSIFIER_API,
+			ZERO_SHOT_CLASSIFIER_API,
+			FIXED_CLASSIFIER_API,
+			CHAT_CLASSIFIER_API,
+		],
 		auth: {
 			apiKey: {
 				name: "Lemonade Server API key",

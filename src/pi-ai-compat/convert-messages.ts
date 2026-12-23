@@ -2,7 +2,7 @@
  * Fork-owned copy of pi-ai's `convertMessages`/`convertTools` from
  * `api/openai-completions.ts`.
  *
- * Provenance: @earendil-works/pi-ai 1.8.0 (synced 2026-12-05),
+ * Provenance: @earendil-works/pi-ai 1.11.0 (synced 2026-12-23; verified byte-identical to 1.10.0),
  * `dist/api/openai-completions.js` (verbatim: convertMessages, convertTools
  * and their file-local helpers — the is*ContentBlock guards and
  * resolveReasoningReplay — plus the

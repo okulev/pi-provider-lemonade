@@ -1,6 +1,6 @@
 {
   "name": "pi-provider-lemonade",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "description": "Pi model provider that auto-discovers models from a Lemonade Server and integrates them into Pi via the server's OpenAI-compatible API",
   "type": "module",
   "license": "MIT",
@@ -44,8 +44,8 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "~1.10.0",
-    "@earendil-works/pi-coding-agent": "~1.10.0",
+    "@earendil-works/pi-ai": "~1.11.0",
+    "@earendil-works/pi-coding-agent": "~1.11.0",
     "@types/node": "^24.0.0",
     "tsx": "^4.23.1",
     "typescript": "^6.0.0"
@@ -68,5 +68,9 @@
   },
   "dependencies": {
     "openai": "7.59.0"
+  },
+  "overrides": {
+    "ws": "^8.23.0",
+    "semver": "^7.8.6"
   }
 }
